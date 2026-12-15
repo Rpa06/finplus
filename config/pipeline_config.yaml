@@ -1,0 +1,22 @@
+paths:
+  client_csv: data/raw/CLIENT.CSV
+  behavioural_csv: data/raw/BEHAVIOURAL.CSV
+  gold_dir: artifacts/gold
+  serving_dir: artifacts/serving
+
+reproducibility:
+  random_seed: 2026
+  cv_folds: 5
+  conformal_alpha: 0.10
+
+governance:
+  target_col: "NON_COMPLIANT_CONTRACT"
+  id_col: "CLIENT_ID"
+  leakage_columns:
+    - "BEHAVIORAL_SCORING"
+
+prescriptive_thresholds:
+  prob_critical: 0.35
+  prob_preventive: 0.18
+  uncertainty_manual_review: 0.22
+  estimated_intervention_effectiveness: 0.38
