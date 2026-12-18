@@ -194,3 +194,56 @@ def test_audit_requires_configured_identifiers_and_target(etl_module, spark_sess
             behavioural_df,
             {"governance": {"id_col": "CLIENT_ID", "target_col": "NON_COMPLIANT_CONTRACT"}},
         )
+
+
+def test_add_static_features_creates_admission_features(etl_module, spark_session):
+    client_df = spark_session.createDataFrame(
+        [
+            ("100.0", "1000.0", "3", "7", "0.8", "0.6"),
+            ("50.0", "0", "0", "0", "0.4", None),
+        ],
+        [
+            "INSTALLMENT",
+            "TOTAL_INCOME",
+            "NUM_STATUS_DENIED",
+            "NUM_STATUS_AUTHORIZED",
+            "PROACTIVE_SCORING",
+            "REACTIVE_SCORING",
+        ],
+    )
+
+    result = etl_module.add_static_features(client_df).collect()
+
+    assert abs(result[0]["dti_ratio"] - 0.1) < 1e-9
+    assert abs(result[0]["denial_rate"] - 0.3) < 1e-9
+    assert abs(result[0]["credit_grant_ratio"] - 0.7) < 1e-9
+    assert abs(result[0]["combined_scoring"] - 0.72) < 1e-9
+    assert result[1]["dti_ratio"] is None
+    assert result[1]["denial_rate"] is None
+    assert result[1]["credit_grant_ratio"] is None
+
+
+def test_add_card_cohort_marks_coverage_without_card_imputation(etl_module, spark_session):
+    client_df = spark_session.createDataFrame(
+        [("c1",), ("c2",), (None,)], ["CLIENT_ID"]
+    )
+    behavioural_df = spark_session.createDataFrame(
+        [("c1",), ("c1",), ("c3",)], ["CLIENT_ID"]
+    )
+
+    result = etl_module.add_card_cohort(client_df, behavioural_df).collect()
+
+    rows = {row["CLIENT_ID"]: row["has_card"] for row in result if row["CLIENT_ID"] is not None}
+    assert rows == {"c1": True, "c2": False}
+
+
+def test_isolate_leakage_removes_behavioral_scoring(etl_module, spark_session):
+    client_df = spark_session.createDataFrame(
+        [("c1", "0.75", "0.6")],
+        ["CLIENT_ID", "BEHAVIORAL_SCORING", "combined_scoring"],
+    )
+
+    result = etl_module.isolate_leakage(client_df, ["BEHAVIORAL_SCORING"])
+
+    assert "BEHAVIORAL_SCORING" not in result.columns
+    assert "combined_scoring" in result.columns

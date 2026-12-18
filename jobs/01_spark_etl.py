@@ -210,8 +210,94 @@ def audit_source_quality(client_df: Any, behavioural_df: Any, config: dict[str, 
     }
 
 
+def safe_numeric_ratio(dataframe: Any, numerator: str, denominator: str, alias: str) -> Any:
+    """Create a ratio only when both source columns exist and denominator is non-zero."""
+    from pyspark.sql import functions as F
+
+    if numerator not in dataframe.columns or denominator not in dataframe.columns:
+        return F.lit(None).cast("double").alias(alias)
+
+    numerator_value = F.col(numerator).cast("double")
+    denominator_value = F.col(denominator).cast("double")
+    return (
+        F.when(
+            F.col(denominator).isNull()
+            | (F.col(denominator).cast("double") == 0),
+            F.lit(None).cast("double"),
+        )
+        .otherwise(numerator_value / denominator_value)
+        .alias(alias)
+    )
+
+
+def add_static_features(client_df: Any) -> Any:
+    """Create admission features without using a posteriori behavioral scoring."""
+    from pyspark.sql import functions as F
+
+    result = client_df
+
+    dti = safe_numeric_ratio(result, "INSTALLMENT", "TOTAL_INCOME", "dti_ratio")
+    result = result.withColumn("dti_ratio", dti)
+
+    denied = F.col("NUM_STATUS_DENIED").cast("double") if "NUM_STATUS_DENIED" in result.columns else F.lit(None).cast("double")
+    authorized = F.col("NUM_STATUS_AUTHORIZED").cast("double") if "NUM_STATUS_AUTHORIZED" in result.columns else F.lit(None).cast("double")
+
+    if "NUM_STATUS_DENIED" in result.columns and "NUM_STATUS_AUTHORIZED" in result.columns:
+        denial_denominator = denied + authorized
+        grant_denominator = denied + authorized
+        result = result.withColumn(
+            "denial_rate",
+            F.when(denial_denominator.isNull() | (denial_denominator == 0), F.lit(None).cast("double"))
+            .otherwise(denied / denial_denominator),
+        ).withColumn(
+            "credit_grant_ratio",
+            F.when(grant_denominator.isNull() | (grant_denominator == 0), F.lit(None).cast("double"))
+            .otherwise(authorized / grant_denominator),
+        )
+    else:
+        result = result.withColumn("denial_rate", F.lit(None).cast("double"))
+        result = result.withColumn("credit_grant_ratio", F.lit(None).cast("double"))
+
+    proactive = F.col("PROACTIVE_SCORING").cast("double") if "PROACTIVE_SCORING" in result.columns else F.lit(0.0)
+    reactive = F.col("REACTIVE_SCORING").cast("double") if "REACTIVE_SCORING" in result.columns else F.lit(0.0)
+
+    return result.withColumn(
+        "combined_scoring",
+        F.lit(0.6) * proactive + F.lit(0.4) * reactive,
+    )
+
+
+def add_card_cohort(client_df: Any, behavioural_df: Any, id_col: str = "CLIENT_ID") -> Any:
+    """Mark behavioural coverage explicitly; never zero-impute missing card history."""
+    from pyspark.sql import functions as F
+
+    if id_col not in client_df.columns:
+        raise ValueError(f"La columna {id_col} no está en la tabla de clientes")
+    if id_col not in behavioural_df.columns:
+        raise ValueError(f"La columna {id_col} no está en la tabla conductual")
+
+    card_ids = behavioural_df.select(F.col(id_col).alias("_card_client_id")).where(
+        F.col("_card_client_id").isNotNull()
+    ).distinct()
+
+    return (
+        client_df.withColumn("_client_id_for_card_join", F.col(id_col))
+        .join(card_ids, F.col("_client_id_for_card_join") == F.col("_card_client_id"), "left")
+        .withColumn("has_card", F.col("_card_client_id").isNotNull())
+        .drop("_client_id_for_card_join", "_card_client_id")
+    )
+
+
+def isolate_leakage(client_df: Any, leakage_columns: list[str]) -> Any:
+    """Remove posteriors from the admission gold table while reporting the isolation."""
+    existing = [column for column in leakage_columns if column in client_df.columns]
+    return client_df.drop(*existing)
+
+
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Load both source CSVs using the schemas defined by the project spec."""
+    from pyspark.sql import functions as F
+
     config = load_config(config_path)
     LOGGER.info("Configuración cargada desde %s", config_path)
 
@@ -226,6 +312,28 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         )
         behavioural_df = normalize_behavioural_dates(behavioural_df)
         quality_report = audit_source_quality(client_df, behavioural_df, config)
+
+        client_df = add_static_features(client_df)
+        client_df = add_card_cohort(
+            client_df,
+            behavioural_df,
+            id_col=config["governance"]["id_col"],
+        )
+
+        leakage_columns = config["governance"].get("leakage_columns", [])
+        present_before_isolation = [
+            column for column in leakage_columns if column in client_df.columns
+        ]
+        client_df = isolate_leakage(client_df, leakage_columns)
+        quality_report["leakage_audit"] = {
+            "source_columns_detected": present_before_isolation,
+            "columns_removed_from_gold_client": present_before_isolation,
+            "columns_remaining_in_gold_client": [
+                column for column in leakage_columns if column in client_df.columns
+            ],
+            "has_card_cohort_available": "has_card" in client_df.columns,
+        }
+
         LOGGER.info(
             "CSV auditados: clientes=%d filas, behavioral=%d filas, cobertura=%.2f%%, fechas inválidas=%d",
             quality_report["row_counts"]["client"],
@@ -237,6 +345,11 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             "Columnas cargadas con esquemas explícitos: client=%d, behavioural=%d",
             len(client_df.columns),
             len([column for column in behavioural_df.columns if column != "DATE_PARSED"]),
+        )
+        LOGGER.info(
+            "Features estáticas y cohorte creadas: has_card=%d, sin tarjeta=%d",
+            client_df.where(F.col("has_card") == True).count(),
+            client_df.where(F.col("has_card") == False).count(),
         )
     finally:
         spark.stop()
