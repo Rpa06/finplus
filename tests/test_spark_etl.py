@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 JOB_PATH = ROOT / "jobs" / "01_spark_etl.py"
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def etl_module():
     pytest.importorskip("yaml")
     spec = importlib.util.spec_from_file_location("finplus_spark_etl", JOB_PATH)
@@ -120,3 +120,77 @@ def test_read_explicit_csv_uses_strict_options(etl_module, tmp_path):
     assert ("option", "mode", "FAILFAST") in calls
     assert ("schema", "explicit-schema") in calls
     assert ("csv", str(csv_path)) in calls
+
+
+@pytest.fixture(scope="module")
+def spark_session(etl_module):
+    pytest.importorskip("pyspark")
+    spark = etl_module.build_spark("finplus-etl-quality-tests")
+    spark.sparkContext.setLogLevel("ERROR")
+    yield spark
+    spark.stop()
+
+
+def test_normalize_behavioural_dates_preserves_source_and_parses_iso(
+    etl_module, spark_session
+):
+    source = spark_session.createDataFrame(
+        [("2024-12-31",), ("not-a-date",), (None,)], ["DATE"]
+    )
+
+    rows = etl_module.normalize_behavioural_dates(source).collect()
+
+    assert rows[0]["DATE"] == "2024-12-31"
+    assert str(rows[0]["DATE_PARSED"]) == "2024-12-31"
+    assert rows[1]["DATE_PARSED"] is None
+    assert rows[2]["DATE_PARSED"] is None
+
+
+def test_audit_source_quality_reports_duplicates_coverage_and_invalid_data(
+    etl_module, spark_session
+):
+    client_df = spark_session.createDataFrame(
+        [
+            ("c1", "0", "100.0", "2024.5", "1.0", "2.0"),
+            ("c2", "1", "200.0", "2023.0", "2.0", "3.0"),
+            ("c2", "2", "bad", "2022.0", "3.0", "4.0"),
+            (None, "0", "50.0", "2020.0", "1.0", "1.0"),
+        ],
+        [
+            "CLIENT_ID",
+            "NON_COMPLIANT_CONTRACT",
+            "AMOUNT_PRODUCT",
+            "TOTAL_INCOME",
+            "REACTIVE_SCORING",
+            "PROACTIVE_SCORING",
+        ],
+    )
+    behavioural_df = spark_session.createDataFrame(
+        [("c2", "contract-1", "2024-12-31"), ("c3", "contract-2", "bad-date")],
+        ["CLIENT_ID", "CONTRACT_ID", "DATE"],
+    )
+    config = {
+        "governance": {"id_col": "CLIENT_ID", "target_col": "NON_COMPLIANT_CONTRACT"}
+    }
+
+    report = etl_module.audit_source_quality(client_df, behavioural_df, config)
+
+    assert report["identifiers"]["client_duplicate_rows"] == 1
+    assert report["identifiers"]["client_null_rows"] == 1
+    assert report["identifiers"]["matched_unique_clients"] == 1
+    assert report["target"]["invalid_or_missing_count"] == 1
+    assert report["numeric_profiles"]["AMOUNT_PRODUCT"]["invalid_count"] == 1
+    assert report["behavioural_date"]["invalid_count"] == 1
+    assert report["behavioural_date"]["minimum_date"].isoformat() == "2024-12-31"
+
+
+def test_audit_requires_configured_identifiers_and_target(etl_module, spark_session):
+    client_df = spark_session.createDataFrame([("c1",)], ["CLIENT_ID"])
+    behavioural_df = spark_session.createDataFrame([("c1",)], ["CLIENT_ID"])
+
+    with pytest.raises(ValueError, match="variable objetivo"):
+        etl_module.audit_source_quality(
+            client_df,
+            behavioural_df,
+            {"governance": {"id_col": "CLIENT_ID", "target_col": "NON_COMPLIANT_CONTRACT"}},
+        )

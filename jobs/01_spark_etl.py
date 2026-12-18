@@ -82,6 +82,134 @@ def read_explicit_csv(spark: Any, csv_path: str | Path, schema: Any):
     return dataframe
 
 
+def normalize_behavioural_dates(behavioural_df: Any) -> Any:
+    """Parse the observed ISO date and retain the original DATE source value."""
+    from pyspark.sql import functions as F
+
+    if "DATE" not in behavioural_df.columns:
+        raise ValueError("BEHAVIOURAL.csv no contiene la columna DATE")
+
+    return behavioural_df.withColumn(
+        "DATE_PARSED", F.to_date(F.trim(F.col("DATE")), "yyyy-MM-dd")
+    )
+
+
+def _column_profile(dataframe: Any, column: str, cast_type: str = "double") -> dict[str, Any]:
+    """Summarize nulls, parse failures and numeric range without collecting rows."""
+    from pyspark.sql import functions as F
+
+    total = dataframe.count()
+    if column not in dataframe.columns:
+        return {"present": False, "row_count": total}
+
+    raw = F.trim(F.col(column))
+    parsed = raw.cast(cast_type)
+    row = dataframe.agg(
+        F.count(F.when(F.col(column).isNull() | (raw == ""), 1)).alias("missing_count"),
+        F.count(F.when(raw.isNotNull() & (raw != "") & parsed.isNull(), 1)).alias("invalid_count"),
+        F.min(parsed).alias("minimum"),
+        F.max(parsed).alias("maximum"),
+    ).first()
+    return {"present": True, "row_count": total, **row.asDict()}
+
+
+def audit_source_quality(client_df: Any, behavioural_df: Any, config: dict[str, Any]) -> dict[str, Any]:
+    """Audit source schemas, identifiers, target/ranges, joins and source dates."""
+    from pyspark.sql import functions as F
+
+    id_col = config["governance"]["id_col"]
+    target_col = config["governance"]["target_col"]
+    if id_col not in client_df.columns or id_col not in behavioural_df.columns:
+        raise ValueError(f"La columna de cruce requerida {id_col} debe estar en ambas fuentes")
+    if target_col not in client_df.columns:
+        raise ValueError(f"La variable objetivo {target_col} no está en CLIENTS.csv")
+    if "DATE_PARSED" not in behavioural_df.columns:
+        behavioural_df = normalize_behavioural_dates(behavioural_df)
+
+    client_rows = client_df.count()
+    behavioural_rows = behavioural_df.count()
+    client_ids = client_df.select(id_col).distinct()
+    behavioural_ids = behavioural_df.select(id_col).distinct()
+    unique_client_ids = client_ids.where(F.col(id_col).isNotNull()).count()
+    unique_behavioural_ids = behavioural_ids.where(F.col(id_col).isNotNull()).count()
+    duplicate_client_rows = (
+        client_df.where(F.col(id_col).isNotNull())
+        .groupBy(id_col)
+        .count()
+        .where(F.col("count") > 1)
+        .agg(F.sum(F.col("count") - 1).alias("duplicate_rows"))
+        .first()["duplicate_rows"]
+        or 0
+    )
+    matching_clients = client_ids.join(behavioural_ids, id_col, "inner").count()
+
+    target_counts = {
+        str(row[target_col]): row["count"]
+        for row in client_df.groupBy(target_col).count().collect()
+    }
+    valid_target_count = client_df.where(
+        F.trim(F.col(target_col)).isin("0", "1")
+    ).count()
+
+    numeric_profiles = {
+        column: _column_profile(client_df, column)
+        for column in (
+            "AMOUNT_PRODUCT",
+            "TOTAL_INCOME",
+            "INSTALLMENT",
+            "REACTIVE_SCORING",
+            "PROACTIVE_SCORING",
+        )
+        if column in client_df.columns
+    }
+    date_row = behavioural_df.agg(
+        F.count(F.when(F.col("DATE").isNull() | (F.trim(F.col("DATE")) == ""), 1)).alias("missing_count"),
+        F.count(F.when(F.col("DATE").isNotNull() & F.col("DATE_PARSED").isNull(), 1)).alias("invalid_count"),
+        F.min("DATE_PARSED").alias("minimum_date"),
+        F.max("DATE_PARSED").alias("maximum_date"),
+    ).first().asDict()
+
+    return {
+        "source_files": {"client": "CLIENTS.csv", "behavioural": "BEHAVIOURAL.csv"},
+        "schemas": {
+            "client_columns": client_df.columns,
+            "behavioural_columns": [c for c in behavioural_df.columns if c != "DATE_PARSED"],
+        },
+        "row_counts": {"client": client_rows, "behavioural": behavioural_rows},
+        "identifiers": {
+            "client_unique_non_null": unique_client_ids,
+            "behavioural_unique_non_null": unique_behavioural_ids,
+            "client_duplicate_rows": duplicate_client_rows,
+            "client_null_rows": client_rows - client_df.where(F.col(id_col).isNotNull()).count(),
+            "behavioural_null_rows": behavioural_rows
+            - behavioural_df.where(F.col(id_col).isNotNull()).count(),
+            "matched_unique_clients": matching_clients,
+            "client_to_behavioural_coverage": matching_clients / unique_client_ids
+            if unique_client_ids
+            else 0.0,
+        },
+        "target": {
+            "column": target_col,
+            "value_counts": target_counts,
+            "invalid_or_missing_count": client_rows - valid_target_count,
+            "allowed_values": ["0", "1"],
+        },
+        "numeric_profiles": numeric_profiles,
+        "behavioural_date": {
+            "column": "DATE",
+            "documented_format": "dd/mm/YYY (Data_Dictionary.xlsx)",
+            "observed_format": "yyyy-MM-dd",
+            **date_row,
+        },
+        "dictionary_discrepancies": [
+            "El diccionario nombra CLIENT.CSV; el archivo disponible es CLIENTS.csv.",
+            "El diccionario describe BEHAVIOURAL.DATE como dd/mm/YYY; los valores observados siguen yyyy-MM-dd.",
+            "LAST_UPDATE es un número de días desde la última actualización según el diccionario; no se interpreta como fecha.",
+            "No se detectó una columna Previous Debt explícita; sus agregados no se reconstruyen ni se inventan.",
+        ],
+    }
+
+
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Load both source CSVs using the schemas defined by the project spec."""
     config = load_config(config_path)
@@ -96,10 +224,19 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         behavioural_df = read_explicit_csv(
             spark, config["paths"]["behavioural_csv"], behavioural_schema
         )
+        behavioural_df = normalize_behavioural_dates(behavioural_df)
+        quality_report = audit_source_quality(client_df, behavioural_df, config)
         LOGGER.info(
-            "CSV cargados con esquemas explícitos: client=%d columnas, behavioural=%d columnas",
+            "CSV auditados: clientes=%d filas, behavioral=%d filas, cobertura=%.2f%%, fechas inválidas=%d",
+            quality_report["row_counts"]["client"],
+            quality_report["row_counts"]["behavioural"],
+            quality_report["identifiers"]["client_to_behavioural_coverage"] * 100,
+            quality_report["behavioural_date"]["invalid_count"],
+        )
+        LOGGER.info(
+            "Columnas cargadas con esquemas explícitos: client=%d, behavioural=%d",
             len(client_df.columns),
-            len(behavioural_df.columns),
+            len([column for column in behavioural_df.columns if column != "DATE_PARSED"]),
         )
     finally:
         spark.stop()
