@@ -294,6 +294,85 @@ def isolate_leakage(client_df: Any, leakage_columns: list[str]) -> Any:
     return client_df.drop(*existing)
 
 
+def add_behavioural_ratios(behavioural_df: Any) -> Any:
+    """Add monthly card ratios while preserving source columns and missing values.
+
+    The provided CSV spells the balance field ``CREDICT_CARD_BALANCE``. The
+    alternative dictionary spelling is accepted as well. Payment coverage is
+    defined here as monthly payment divided by the observed statement balance;
+    zero or invalid denominators result in null, never a fabricated zero.
+    """
+    from pyspark.sql import functions as F
+
+    balance_col = next(
+        (name for name in ("CREDICT_CARD_BALANCE", "CREDIT_CARD_BALANCE") if name in behavioural_df.columns),
+        None,
+    )
+    if balance_col is None:
+        raise ValueError("BEHAVIOURAL.csv no contiene CREDICT_CARD_BALANCE/CREDIT_CARD_BALANCE")
+
+    required = ("CREDIT_CARD_LIMIT", "CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS", "CREDIT_CARD_PAYMENT")
+    missing = [column for column in required if column not in behavioural_df.columns]
+    if missing:
+        raise ValueError(f"Faltan columnas para calcular ratios conductuales: {missing}")
+
+    def ratio(numerator: str, denominator: str):
+        numerator_value = F.trim(F.col(numerator)).cast("double")
+        denominator_value = F.trim(F.col(denominator)).cast("double")
+        return F.when(
+            denominator_value.isNull() | (denominator_value == 0) | numerator_value.isNull(),
+            F.lit(None).cast("double"),
+        ).otherwise(numerator_value / denominator_value)
+
+    return (
+        behavioural_df.withColumn("utilization", ratio(balance_col, "CREDIT_CARD_LIMIT"))
+        .withColumn("atm_ratio", ratio("CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS"))
+        .withColumn("payment_coverage", ratio("CREDIT_CARD_PAYMENT", balance_col))
+    )
+
+
+def build_behavioural_windows(behavioural_df: Any) -> Any:
+    """Add 3/6/12-row rolling statistics and next-observation targets.
+
+    Rows are ordered by the parsed monthly DATE within each client and
+    contract. The source remains intact; DATE_PARSED and derived fields are
+    additional columns. A row-based window intentionally models observation
+    periods and does not synthesize missing months.
+    """
+    from pyspark.sql import Window, functions as F
+
+    required = {"CLIENT_ID", "CONTRACT_ID", "DATE"}
+    missing = sorted(required.difference(behavioural_df.columns))
+    if missing:
+        raise ValueError(f"Faltan columnas para las ventanas conductuales: {missing}")
+
+    result = normalize_behavioural_dates(behavioural_df)
+    result = add_behavioural_ratios(result)
+    order_window = Window.partitionBy("CLIENT_ID", "CONTRACT_ID").orderBy("DATE_PARSED")
+    result = result.withColumn("_observation_index", F.row_number().over(order_window))
+    result = result.withColumn(
+        "utilization_t_plus_1", F.lead("utilization", 1).over(order_window)
+    ).withColumn(
+        "payment_coverage_t_plus_1", F.lead("payment_coverage", 1).over(order_window)
+    )
+
+    metrics = ("utilization", "atm_ratio", "payment_coverage")
+    for months in (3, 6, 12):
+        rolling_window = order_window.rowsBetween(-months + 1, 0)
+        for metric in metrics:
+            result = (
+                result.withColumn(f"{metric}_mean_{months}m", F.avg(metric).over(rolling_window))
+                .withColumn(f"{metric}_max_{months}m", F.max(metric).over(rolling_window))
+                .withColumn(f"{metric}_std_{months}m", F.stddev_pop(metric).over(rolling_window))
+                .withColumn(
+                    f"{metric}_slope_{months}m",
+                    F.regr_slope(F.col(metric), F.col("_observation_index")).over(rolling_window),
+                )
+            )
+
+    return result.drop("_observation_index")
+
+
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Load both source CSVs using the schemas defined by the project spec."""
     from pyspark.sql import functions as F
@@ -333,6 +412,8 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             ],
             "has_card_cohort_available": "has_card" in client_df.columns,
         }
+
+        behavioural_df = build_behavioural_windows(behavioural_df)
 
         LOGGER.info(
             "CSV auditados: clientes=%d filas, behavioral=%d filas, cobertura=%.2f%%, fechas inválidas=%d",

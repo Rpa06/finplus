@@ -247,3 +247,68 @@ def test_isolate_leakage_removes_behavioral_scoring(etl_module, spark_session):
 
     assert "BEHAVIORAL_SCORING" not in result.columns
     assert "combined_scoring" in result.columns
+
+
+def test_behavioural_windows_compute_ratios_rollups_and_t_plus_1(etl_module, spark_session):
+    source = spark_session.createDataFrame(
+        [
+            ("c1", "k1", "2024-01-31", "100", "1000", "20", "100", "50"),
+            ("c1", "k1", "2024-02-29", "200", "1000", "30", "100", "100"),
+            ("c1", "k1", "2024-03-31", "300", "1000", "40", "100", "150"),
+            ("c1", "k1", "2024-04-30", "400", "1000", "50", "100", "200"),
+            ("c1", "k2", "2024-01-31", "500", "1000", "10", "100", "250"),
+        ],
+        [
+            "CLIENT_ID",
+            "CONTRACT_ID",
+            "DATE",
+            "CREDICT_CARD_BALANCE",
+            "CREDIT_CARD_LIMIT",
+            "CREDIT_CARD_DRAWINGS_ATM",
+            "CREDIT_CARD_DRAWINGS",
+            "CREDIT_CARD_PAYMENT",
+        ],
+    )
+
+    rows = {
+        (row["CONTRACT_ID"], row["DATE"]): row
+        for row in etl_module.build_behavioural_windows(source).collect()
+    }
+    april = rows[("k1", "2024-04-30")]
+    march = rows[("k1", "2024-03-31")]
+    january_k1 = rows[("k1", "2024-01-31")]
+    january_k2 = rows[("k2", "2024-01-31")]
+
+    assert abs(april["utilization"] - 0.4) < 1e-9
+    assert abs(april["atm_ratio"] - 0.5) < 1e-9
+    assert abs(april["payment_coverage"] - 0.5) < 1e-9
+    assert abs(april["utilization_mean_3m"] - 0.3) < 1e-9
+    assert abs(april["utilization_max_3m"] - 0.4) < 1e-9
+    assert abs(april["utilization_slope_3m"] - 0.1) < 1e-9
+    assert abs(march["utilization_t_plus_1"] - 0.4) < 1e-9
+    assert abs(march["payment_coverage_t_plus_1"] - 0.5) < 1e-9
+    assert january_k1["utilization_t_plus_1"] == pytest.approx(0.2)
+    assert january_k2["utilization_t_plus_1"] is None
+    assert april["utilization_mean_12m"] == pytest.approx(0.25)
+
+
+def test_behavioural_ratios_keep_zero_denominators_null(etl_module, spark_session):
+    source = spark_session.createDataFrame(
+        [("c1", "k1", "2024-01-31", "100", "0", "10", "0", "5")],
+        [
+            "CLIENT_ID",
+            "CONTRACT_ID",
+            "DATE",
+            "CREDICT_CARD_BALANCE",
+            "CREDIT_CARD_LIMIT",
+            "CREDIT_CARD_DRAWINGS_ATM",
+            "CREDIT_CARD_DRAWINGS",
+            "CREDIT_CARD_PAYMENT",
+        ],
+    )
+
+    row = etl_module.add_behavioural_ratios(source).first()
+
+    assert row["utilization"] is None
+    assert row["atm_ratio"] is None
+    assert row["payment_coverage"] == pytest.approx(0.05)
