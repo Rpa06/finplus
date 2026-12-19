@@ -1,9 +1,10 @@
-"""Capa 3 - Servicio HTTP REST para FinPlus FRL-Engine."""
+"""API de exploración de cartera y evaluación del modelo FinPlus Lite."""
 
 from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,27 +19,18 @@ SERVING_DIR = ROOT_DIR / "artifacts" / "serving"
 APP_DIR = ROOT_DIR / "app"
 HOST = os.environ.get("FINPLUS_HOST", "0.0.0.0")
 PORT = int(os.environ.get("FINPLUS_PORT", "8000"))
+LOGGER = logging.getLogger("finplus.api")
 
 
-def _safe_float(value: Any, default: float = 0.0) -> float:
+def _number(value: Any) -> float | None:
     try:
         result = float(value)
-        return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _optional_float(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    try:
-        result = float(value)
-        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
+    return result if math.isfinite(result) else None
 
 
-def _binary_flag(value: Any) -> int | None:
+def _flag(value: Any) -> int | None:
     if value is None:
         return None
     normalized = str(value).strip().lower()
@@ -46,19 +38,10 @@ def _binary_flag(value: Any) -> int | None:
         return 1
     if normalized in {"0", "false", "no", "n"}:
         return 0
+    numeric = _number(value)
+    if numeric in {0.0, 1.0}:
+        return int(numeric)
     return None
-
-
-def load_json(name: str) -> dict[str, Any] | list[Any]:
-    path = SERVING_DIR / name
-    if not path.is_file():
-        return {} if name != "scored_portfolio.json" else []
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-        return payload
-    except (json.JSONDecodeError, OSError):
-        return {} if name != "scored_portfolio.json" else []
 
 
 class PortfolioStore:
@@ -75,15 +58,15 @@ class PortfolioStore:
         self._scoring_available = False
         self._portfolio_lock = Lock()
 
-    def _load(self, name: str) -> dict[str, Any] | list[Any]:
+    def _load_json(self, name: str) -> Any:
         path = self.serving_dir / name
         if not path.is_file():
-            return {} if name != "scored_portfolio.json" else []
+            return None
         try:
-            with path.open("r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except (json.JSONDecodeError, OSError):
-            return {} if name != "scored_portfolio.json" else []
+            with path.open("r", encoding="utf-8") as file:
+                return json.load(file)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise RuntimeError(f"No se pudo leer el artefacto {path}: {exc}") from exc
 
     @property
     def portfolio(self) -> list[dict[str, Any]]:
@@ -93,34 +76,34 @@ class PortfolioStore:
         with self._portfolio_lock:
             if self._portfolio_cache is not None:
                 return self._portfolio_cache
-
-            payload = self._load("scored_portfolio.json")
-            if isinstance(payload, list) and payload:
+            payload = self._load_json("scored_portfolio.json")
+            if payload is not None:
+                if not isinstance(payload, list):
+                    raise ValueError("scored_portfolio.json debe contener una lista de clientes")
                 self._portfolio_cache = payload
-                self._scoring_available = True
+                self._scoring_available = bool(payload) and all("p" in row for row in payload)
                 return self._portfolio_cache
 
             rows: list[dict[str, Any]] = []
             if self.raw_clients_path is not None and self.raw_clients_path.is_file():
-                with self.raw_clients_path.open("r", encoding="utf-8-sig", newline="") as fh:
-                    for source in csv.DictReader(fh):
+                with self.raw_clients_path.open("r", encoding="utf-8-sig", newline="") as file:
+                    for source in csv.DictReader(file):
                         rows.append({
                             "id": source.get("CLIENT_ID"),
-                            "target": int(_safe_float(source.get("NON_COMPLIANT_CONTRACT"))),
+                            "target": _flag(source.get("NON_COMPLIANT_CONTRACT")),
                             "product": source.get("NAME_PRODUCT_TYPE") or None,
                             "occupation": source.get("OCCUPATION") or None,
-                            "digital": source.get("DIGITAL_CLIENT") or None,
+                            "sector": source.get("EMPLOYER_ORGANIZATION_TYPE") or None,
+                            "digital": _flag(source.get("DIGITAL_CLIENT")),
                             "has_card": None,
-                            "amount": _optional_float(source.get("AMOUNT_PRODUCT")),
+                            "amount": _number(source.get("AMOUNT_PRODUCT")),
+                            "income": _number(source.get("TOTAL_INCOME")),
+                            "installment": _number(source.get("INSTALLMENT")),
+                            "age": _number(source.get("AGE_IN_YEARS")),
                             "p": None,
-                            "el": None,
-                            "savings": None,
-                            "hi_conf": None,
-                            "archetype": None,
-                            "action": None,
                         })
             self._portfolio_cache = rows
-        return self._portfolio_cache
+            return rows
 
     @property
     def scoring_available(self) -> bool:
@@ -132,192 +115,183 @@ class PortfolioStore:
         return {
             "products": sorted({str(row["product"]) for row in rows if row.get("product")}),
             "occupations": sorted({str(row["occupation"]) for row in rows if row.get("occupation")}),
-            "card_cohort_available": self.scoring_available,
+            "card_cohort_available": any(row.get("has_card") is not None for row in rows),
         }
 
     def filter_portfolio(self, params: dict[str, list[str]]) -> list[dict[str, Any]]:
-        rows = self.portfolio
-        product = params.get("product", params.get("NAME_PRODUCT_TYPE", [""]))[0].strip()
-        occupation = params.get("occupation", params.get("OCCUPATION", [""]))[0].strip()
-        digital = params.get("digital", params.get("DIGITAL_CLIENT", [""]))[0].strip()
-        cohort = params.get("cohort", params.get("has_card", [""]))[0].strip().lower()
+        products = {
+            value.strip().lower()
+            for value in params.get("product", [])
+            if value.strip()
+        }
+        occupations = {
+            value.strip().lower()
+            for value in params.get("occupation", [])
+            if value.strip()
+        }
+        digital_values = params.get("digital", [])
+        digital = {_flag(value) for value in digital_values}
+        digital.discard(None)
+        cohorts = {
+            value.strip().lower()
+            for value in params.get("cohort", [])
+            if value.strip()
+        }
+        cohort_flags = set()
+        if cohorts.intersection({"with_card", "1", "true"}):
+            cohort_flags.add(1)
+        if cohorts.intersection({"without_card", "0", "false"}):
+            cohort_flags.add(0)
 
         def matches(row: dict[str, Any]) -> bool:
-            if product and str(row.get("product") or "").strip().lower() != product.lower():
+            if products and str(row.get("product") or "").strip().lower() not in products:
                 return False
-            if occupation and str(row.get("occupation") or "").strip().lower() != occupation.lower():
+            if occupations and str(row.get("occupation") or "").strip().lower() not in occupations:
                 return False
-            if digital:
-                expected = "1" if digital.lower() in {"1", "true", "yes", "si"} else "0"
-                if str(row.get("digital") if row.get("digital") is not None else "") != expected:
-                    return False
-            if cohort in {"with_card", "con_tarjeta", "1", "true"}:
-                if row.get("has_card") is None or int(row.get("has_card", 0)) != 1:
-                    return False
-            if cohort in {"without_card", "sin_tarjeta", "0", "false"}:
-                if row.get("has_card") is None or int(row.get("has_card", 0)) != 0:
-                    return False
+            if digital_values and _flag(row.get("digital")) not in digital:
+                return False
+            if cohorts and _flag(row.get("has_card")) not in cohort_flags:
+                return False
             return True
 
-        return [row for row in rows if matches(row)]
+        return [row for row in self.portfolio if matches(row)]
 
     def summary(self, params: dict[str, list[str]]) -> dict[str, Any]:
         rows = self.filter_portfolio(params)
-        metrics = self._load("model_metrics.json")
-        quality = self._load("data_quality_report.json")
-        metrics_payload = metrics if isinstance(metrics, dict) else {}
-        quality_payload = quality if isinstance(quality, dict) else {}
-        portfolio_loaded = bool(self.portfolio)
-        amount_values = [
-            amount for amount in (_optional_float(row.get("amount")) for row in rows)
-            if amount is not None
+        valid_targets = [target for target in (_flag(row.get("target")) for row in rows) if target is not None]
+        amounts = [amount for amount in (_number(row.get("amount")) for row in rows) if amount is not None]
+        digital_flags = [flag for flag in (_flag(row.get("digital")) for row in rows) if flag is not None]
+        card_flags = [flag for flag in (_flag(row.get("has_card")) for row in rows) if flag is not None]
+        incumplido_amounts = [
+            amount for row in rows if _flag(row.get("target")) == 1
+            for amount in [_number(row.get("amount"))] if amount is not None
         ]
-        digital_values = [
-            value for value in (_binary_flag(row.get("digital")) for row in rows)
-            if value is not None
-        ]
-        contractual_amount = sum(amount_values) if amount_values else None
-        average_amount = (
-            contractual_amount / len(amount_values) if contractual_amount is not None else None
-        )
-        digital_rate = (
-            sum(digital_values) / len(digital_values) if digital_values else None
-        )
-
-        if rows and self.scoring_available:
-            count = len(rows)
-            observed = sum(int(row.get("target", 0)) for row in rows) / count
-            predicted = sum(_safe_float(row.get("p")) for row in rows) / count
-            exposure = sum(_safe_float(row.get("el")) for row in rows)
-            card_rows = [row for row in rows if int(row.get("has_card", 0)) == 1]
-            stressed = sum(
-                1
-                for row in card_rows
-                if _safe_float(row.get("util")) > 0.70
-                and _safe_float(row.get("atm_ratio")) > 0.25
-            )
-            stress_rate = stressed / len(card_rows) if card_rows else 0.0
-            high_confidence = sum(1 for row in rows if bool(row.get("hi_conf"))) / count
-            savings = sum(_safe_float(row.get("savings")) for row in rows)
-        elif rows:
-            count = len(rows)
-            observed = sum(int(row.get("target", 0)) for row in rows) / count
-            predicted = None
-            exposure = None
-            stress_rate = None
-            high_confidence = None
-            savings = None
-        elif portfolio_loaded:
-            observed = None
-            predicted = None
-            exposure = None
-            stress_rate = None
-            high_confidence = None
-            savings = None
-        else:
-            kpis = metrics_payload.get("kpis", {}) if isinstance(metrics_payload, dict) else {}
-            target = quality_payload.get("target", {}) if isinstance(quality_payload, dict) else {}
-            counts = target.get("value_counts", {}) if isinstance(target, dict) else {}
-            target_count = int(counts.get("1", 0))
-            total = int(counts.get("0", 0)) + target_count
-            observed = target_count / total if total else _safe_float(kpis.get("observed_default_rate"))
-            predicted = _optional_float(kpis.get("predicted_default_rate"))
-            exposure = _optional_float(kpis.get("total_expected_loss"))
-            stress_rate = _optional_float(kpis.get("card_liquidity_stress_rate"))
-            high_confidence = _optional_float(kpis.get("high_confidence_coverage"))
-            savings = _optional_float(kpis.get("estimated_savings"))
-
+        positives = sum(valid_targets)
+        metrics = self._load_json("model_metrics.json") or {}
+        test_metrics = metrics.get("model", {}) if isinstance(metrics, dict) else {}
         return {
-            "morosidad_observada": round(observed, 6) if observed is not None else None,
-            "morosidad_predicha": round(predicted, 6) if predicted is not None else None,
-            "exposicion_riesgo": round(exposure, 2) if exposure is not None else None,
-            "estres_liquidez_tarjetas": round(stress_rate, 6) if stress_rate is not None else None,
-            "cobertura_alta_confianza": round(high_confidence, 6) if high_confidence is not None else None,
-            "ahorro_potencial": round(savings, 2) if savings is not None else None,
-            "importe_cartera": round(contractual_amount, 2) if contractual_amount is not None else None,
-            "importe_medio": round(average_amount, 2) if average_amount is not None else None,
-            "tasa_cliente_digital": round(digital_rate, 6) if digital_rate is not None else None,
-            "total_clientes": len(rows) if portfolio_loaded else int(
-                (quality_payload.get("row_counts", {}) or {}).get("client", 0)
-            ),
-            "artefactos_modelo_disponibles": self.scoring_available or bool(metrics_payload),
+            "total_clientes": len(rows),
+            "incumplimientos_observados": positives,
+            "tasa_incumplimiento_observada": positives / len(valid_targets) if valid_targets else None,
+            "importe_cartera_contractual": sum(amounts) if amounts else None,
+            "importe_contratos_incumplidos": sum(incumplido_amounts) if incumplido_amounts else None,
+            "importe_medio_contrato": sum(amounts) / len(amounts) if amounts else None,
+            "tasa_cliente_digital": sum(digital_flags) / len(digital_flags) if digital_flags else None,
+            "cobertura_conductual": sum(card_flags) / len(card_flags) if card_flags else None,
             "scoring_available": self.scoring_available,
-            "datos_observados_disponibles": portfolio_loaded or bool(quality_payload),
+            "datos_observados_disponibles": bool(self.portfolio),
+            "model_metrics": test_metrics,
+            "model_name": metrics.get("model_name") if isinstance(metrics, dict) else None,
         }
+
+    @staticmethod
+    def _group(rows: list[dict[str, Any]], label_for: Any) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, float]] = {}
+        for row in rows:
+            label = str(label_for(row) or "Sin dato")
+            group = groups.setdefault(
+                label,
+                {"count": 0, "observed_count": 0, "positive": 0, "amount": 0.0},
+            )
+            group["count"] += 1
+            target = _flag(row.get("target"))
+            if target is not None:
+                group["observed_count"] += 1
+                group["positive"] += target
+            group["amount"] += _number(row.get("amount")) or 0.0
+        return [
+            {
+                "label": label,
+                "count": int(group["count"]),
+                "positive_count": int(group["positive"]),
+                "observed_rate": (
+                    group["positive"] / group["observed_count"]
+                    if group["observed_count"] else None
+                ),
+                "contract_amount": round(group["amount"], 2),
+            }
+            for label, group in sorted(groups.items(), key=lambda item: item[1]["count"], reverse=True)
+        ]
 
     def charts(self, params: dict[str, list[str]]) -> dict[str, Any]:
         rows = self.filter_portfolio(params)
-        trends = self._load("temporal_trends.json")
-        archetypes = self._load("archetypes_summary.json")
-        conformal = self._load("conformal_summary.json")
-        prescriptive = self._load("prescriptive_summary.json")
-        shap = self._load("shap_global.json")
-        metrics = self._load("model_metrics.json")
-        temporal_payload = (
-            trends
-            if isinstance(trends, dict) and "monthly" in trends
-            else {"monthly": [], "monthly_by_target": []}
+        by_digital = self._group(
+            rows, lambda row: {1: "Digital", 0: "No digital"}.get(_flag(row.get("digital")))
         )
-        def summarize_observed_segments(key_for: Any) -> list[dict[str, Any]]:
-            grouped: dict[str, dict[str, Any]] = {}
-            for row in rows:
-                label = str(key_for(row) or "Sin dato")
-                segment = grouped.setdefault(label, {"count": 0, "defaults": 0, "amount": 0.0})
-                segment["count"] += 1
-                segment["defaults"] += int(row.get("target", 0))
-                segment["amount"] += _safe_float(row.get("amount"))
-            return [
-                {
-                    "label": label,
-                    "count": segment["count"],
-                    "observed_default_rate": segment["defaults"] / segment["count"],
-                    "total_amount": round(segment["amount"], 2),
-                }
-                for label, segment in sorted(
-                    grouped.items(), key=lambda item: item[1]["count"], reverse=True
-                )
-            ]
-
-        observed_segments = summarize_observed_segments(lambda row: row.get("occupation"))
-        observed_by_product = summarize_observed_segments(lambda row: row.get("product"))
-        observed_by_digital = summarize_observed_segments(
-            lambda row: {
-                1: "Cliente digital",
-                0: "No digital",
-            }.get(_binary_flag(row.get("digital")))
+        by_card = self._group(
+            rows, lambda row: {1: "Con tarjeta", 0: "Sin tarjeta"}.get(_flag(row.get("has_card")))
         )
+        by_sector = self._group(rows, lambda row: row.get("sector"))
+        total_positive = sum(_flag(row.get("target")) == 1 for row in rows)
+        by_sector_contribution = [
+            {
+                **group,
+                "positive_share": (
+                    group["positive_count"] / total_positive if total_positive else None
+                ),
+            }
+            for group in by_sector
+        ]
         return {
-            "temporal": temporal_payload,
-            "matriz_prescriptiva": [
-                {
-                    "id": row.get("id"),
-                    "risk": row.get("p"),
-                    "exposure": row.get("el"),
-                    "archetype": row.get("archetype"),
-                    "action": row.get("action"),
-                }
-                for row in rows
-            ],
-            "arquetipos": archetypes if isinstance(archetypes, dict) else {"archetypes": []},
-            "observado_por_ocupacion": observed_segments,
-            "observado_por_producto": observed_by_product,
-            "observado_por_digital": observed_by_digital,
-            "scoring_available": self.scoring_available,
-            "modelos": (metrics.get("models", {}) if isinstance(metrics, dict) else {}),
-            "conformidad": conformal if isinstance(conformal, dict) else {"by_cohort": {}},
-            "prescriptivo": prescriptive if isinstance(prescriptive, dict) else {"actions": []},
-            "shap_aproximado": shap if isinstance(shap, dict) else {"cohorts": {}},
-            "calibration": (metrics.get("calibration", {}) if isinstance(metrics, dict) else {}),
+            "by_product": self._group(rows, lambda row: row.get("product")),
+            "by_occupation": self._group(rows, lambda row: row.get("occupation")),
+            "by_sector": by_sector,
+            "by_sector_contribution": by_sector_contribution,
+            "by_digital": by_digital,
+            "by_age": self._group(rows, self._age_band),
+            "by_amount": self._group(rows, self._amount_band),
+            "by_behavioral": by_card,
+            "temporal": self._load_json("temporal_trends.json") or {"monthly": []},
+            "model_metrics": self._load_json("model_metrics.json") or {},
         }
+
+    @staticmethod
+    def _age_band(row: dict[str, Any]) -> str:
+        age = _number(row.get("age"))
+        if age is None:
+            return "Sin dato"
+        if age < 25:
+            return "<25"
+        if age < 35:
+            return "25–34"
+        if age < 45:
+            return "35–44"
+        if age < 55:
+            return "45–54"
+        if age < 65:
+            return "55–64"
+        return "65+"
+
+    @staticmethod
+    def _amount_band(row: dict[str, Any]) -> str:
+        amount = _number(row.get("amount"))
+        if amount is None:
+            return "Sin dato"
+        if amount < 5000:
+            return "<5 mil"
+        if amount < 10000:
+            return "5–10 mil"
+        if amount < 20000:
+            return "10–20 mil"
+        return "20 mil+"
 
     def clients(self, params: dict[str, list[str]]) -> dict[str, Any]:
         try:
             limit = max(1, min(int(params.get("limit", ["100"])[0]), 500))
         except (TypeError, ValueError):
             limit = 100
+        query = params.get("q", [""])[0].strip().lower()
         rows = self.filter_portfolio(params)
-        sort_field = "el" if self.scoring_available else "amount"
-        ranked = sorted(rows, key=lambda row: _safe_float(row.get(sort_field)), reverse=True)
+        if query:
+            rows = [row for row in rows if query in str(row.get("id", "")).lower()]
+        ranked = sorted(
+            rows,
+            key=lambda row: (
+                _number(row.get("p")) if _number(row.get("p")) is not None else -1.0,
+                _number(row.get("amount")) or 0.0,
+            ),
+            reverse=True,
+        )
         return {
             "total": len(rows),
             "limit": limit,
@@ -325,54 +299,19 @@ class PortfolioStore:
             "clients": ranked[:limit],
         }
 
-    def simulate(self, payload: dict[str, Any]) -> dict[str, Any]:
-        client_id = payload.get("client_id")
-        base = None
-        if client_id:
-            base = next((row for row in self.portfolio if str(row.get("id")) == str(client_id)), None)
-
-        base_probability = _safe_float(payload.get("base_probability"))
-        if base is not None:
-            base_probability = _safe_float(base.get("p"), base_probability)
-
-        deltas = {
-            "utilization": _safe_float(payload.get("utilization_delta"), 0.0),
-            "atm_ratio": _safe_float(payload.get("atm_ratio_delta"), 0.0),
-            "payment_coverage": _safe_float(payload.get("payment_coverage_delta"), 0.0),
-            "amount": _safe_float(payload.get("amount_delta"), 0.0),
-        }
-        linear_shift = (
-            deltas["utilization"] * 0.55
-            + deltas["atm_ratio"] * 0.35
-            - deltas["payment_coverage"] * 0.25
-            + deltas["amount"] * 0.000005
-        )
-        probability = max(0.0, min(1.0, base_probability + linear_shift))
-        amount = _safe_float(payload.get("amount"))
-        if base is not None:
-            amount = _safe_float(base.get("amount"), amount)
-        amount += deltas["amount"]
-        return {
-            "client_id": client_id,
-            "base_probability": round(base_probability, 4),
-            "probability": round(probability, 4),
-            "probability_change": round(probability - base_probability, 4),
-            "expected_loss": round(probability * max(0.0, amount), 2),
-            "factors": deltas,
-            "method": "SHAP aproximado lineal sobre probabilidad calibrada",
-            "disclaimer": "Simulación what-if orientativa; no sustituye inferencia clínica o validación fuera de muestra.",
-        }
+    def client(self, client_id: str) -> dict[str, Any] | None:
+        return next((row for row in self.portfolio if str(row.get("id")) == client_id), None)
 
 
 class FinPlusHandler(BaseHTTPRequestHandler):
-    server_version = "FinPlusFRL/1.0"
+    server_version = "FinPlusLite/2.0"
 
     @property
     def store(self) -> PortfolioStore:
-        return getattr(self.server, "portfolio_store", PortfolioStore())
+        return self.server.portfolio_store  # type: ignore[attr-defined]
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        print("%s - - [%s] %s" % (self.address_string(), self.log_date_time_string(), fmt % args))
+        LOGGER.info("%s - %s", self.address_string(), fmt % args)
 
     def _json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -380,99 +319,45 @@ class FinPlusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
         self.end_headers()
         self.wfile.write(body)
-
-    def do_OPTIONS(self) -> None:
-        self._json(204, {})
-
-    def do_HEAD(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-        if path == "/":
-            dashboard = APP_DIR / "dashboard.html"
-            content = dashboard.read_bytes() if dashboard.is_file() else b""
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            return
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         path = parsed.path.rstrip("/") or "/"
-
-        if path == "/":
-            dashboard = APP_DIR / "dashboard.html"
-            if dashboard.is_file():
-                self._serve_file(dashboard)
-            else:
+        try:
+            if path == "/":
+                self._serve_dashboard()
+            elif path == "/api/health":
                 self._json(200, {
-                    "service": "FinPlus FRL-Engine",
-                    "status": "running",
-                    "endpoints": [
-                        "/api/health",
-                        "/api/summary",
-                        "/api/charts",
-                        "/api/clients",
-                        "/api/simulate",
-                    ],
+                    "status": "ok",
+                    "portfolio_loaded": bool(self.store.portfolio),
+                    "scoring_available": self.store.scoring_available,
                 })
-            return
-        if path == "/api/health":
-            self._json(200, {
-                "status": "ok",
-                "portfolio_loaded": len(self.store.portfolio) > 0,
-                "scoring_available": self.store.scoring_available,
-                "serving_dir": str(self.store.serving_dir),
-            })
-            return
-        if path == "/api/filters":
-            self._json(200, self.store.filter_options())
-            return
-        if path == "/api/summary":
-            self._json(200, self.store.summary(params))
-            return
-        if path == "/api/charts":
-            self._json(200, self.store.charts(params))
-            return
-        if path == "/api/clients":
-            self._json(200, self.store.clients(params))
-            return
+            elif path == "/api/filters":
+                self._json(200, self.store.filter_options())
+            elif path == "/api/summary":
+                self._json(200, self.store.summary(params))
+            elif path == "/api/charts":
+                self._json(200, self.store.charts(params))
+            elif path == "/api/clients":
+                self._json(200, self.store.clients(params))
+            elif path == "/api/client":
+                client = self.store.client(params.get("id", [""])[0])
+                self._json(200 if client else 404, client or {"error": "Cliente no encontrado"})
+            else:
+                self._json(404, {"error": "Endpoint no encontrado", "path": path})
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            LOGGER.exception("Error atendiendo %s", path)
+            self._json(500, {"error": str(exc)})
 
-        self._json(404, {"error": "Endpoint no encontrado", "path": path})
-
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path.rstrip("/") != "/api/simulate":
-            self._json(404, {"error": "Endpoint no encontrado", "path": parsed.path})
-            return
+    def _serve_dashboard(self) -> None:
+        dashboard = APP_DIR / "dashboard.html"
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
-                raise ValueError("El cuerpo JSON no puede estar vacío")
-            raw = self.rfile.read(length)
-            payload = json.loads(raw.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("El cuerpo debe ser un objeto JSON")
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-            self._json(400, {"error": str(exc)})
-            return
-        self._json(200, self.store.simulate(payload))
-
-    def _serve_file(self, path: Path) -> None:
-        try:
-            content = path.read_bytes()
-        except OSError:
-            self._json(404, {"error": "Archivo no encontrado"})
+            content = dashboard.read_bytes()
+        except OSError as exc:
+            self._json(404, {"error": f"No se pudo leer el dashboard: {exc}"})
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -489,12 +374,13 @@ def create_server(host: str = HOST, port: int = PORT) -> ThreadingHTTPServer:
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     server = create_server()
-    print(f"FinPlus FRL-Engine API escuchando en http://{HOST}:{PORT}")
+    LOGGER.info("FinPlus Lite API escuchando en http://%s:%d", HOST, PORT)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        LOGGER.info("Cierre solicitado")
     finally:
         server.server_close()
     return 0
