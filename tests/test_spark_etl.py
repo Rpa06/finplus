@@ -237,7 +237,7 @@ def test_add_card_cohort_marks_coverage_without_card_imputation(etl_module, spar
     assert rows == {"c1": True, "c2": False}
 
 
-def test_isolate_leakage_removes_behavioral_scoring(etl_module, spark_session):
+def test_isolate_leakage_preserves_only_audit_prefixed_column(etl_module, spark_session):
     client_df = spark_session.createDataFrame(
         [("c1", "0.75", "0.6")],
         ["CLIENT_ID", "BEHAVIORAL_SCORING", "combined_scoring"],
@@ -246,6 +246,7 @@ def test_isolate_leakage_removes_behavioral_scoring(etl_module, spark_session):
     result = etl_module.isolate_leakage(client_df, ["BEHAVIORAL_SCORING"])
 
     assert "BEHAVIORAL_SCORING" not in result.columns
+    assert "audit_only_BEHAVIORAL_SCORING" in result.columns
     assert "combined_scoring" in result.columns
 
 
@@ -312,3 +313,32 @@ def test_behavioural_ratios_keep_zero_denominators_null(etl_module, spark_sessio
     assert row["utilization"] is None
     assert row["atm_ratio"] is None
     assert row["payment_coverage"] == pytest.approx(0.05)
+
+
+def test_build_temporal_trends_returns_sorted_monthly_summary(etl_module, spark_session):
+    source = spark_session.createDataFrame(
+        [
+            ("2024-02-01", 0.4, 0.2, 0.5),
+            ("2024-01-15", 0.2, 0.1, 0.3),
+            ("2024-02-20", 0.6, 0.4, 0.7),
+        ],
+        ["DATE", "utilization", "atm_ratio", "payment_coverage"],
+    )
+
+    report = etl_module.build_temporal_trends(source)
+
+    assert [row["month"] for row in report["monthly"]] == ["2024-01", "2024-02"]
+    assert report["monthly"][0]["observations"] == 1
+    assert report["monthly"][1]["observations"] == 2
+    assert report["monthly"][1]["utilization_mean"] == pytest.approx(0.5)
+
+
+def test_write_gold_outputs_creates_parquet_and_json(etl_module, spark_session, tmp_path):
+    client_df = spark_session.createDataFrame(
+        [("c1", True, "0.8")], ["CLIENT_ID", "has_card", "audit_only_BEHAVIORAL_SCORING"]
+    )
+    behavioural_df = spark_session.createDataFrame(
+        [("c1", "k1", "2024-01-31", 0.1)],
+        ["CLIENT_ID", "CONTRACT_ID", "DATE", "utilization"],
+    )
+    config = {"paths": {"gold_dir": str(tmp_path / "gold"), "serving_dir": str(tmp_path / "serving")}}

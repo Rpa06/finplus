@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import csv
+import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -289,9 +291,15 @@ def add_card_cohort(client_df: Any, behavioural_df: Any, id_col: str = "CLIENT_I
 
 
 def isolate_leakage(client_df: Any, leakage_columns: list[str]) -> Any:
-    """Remove posteriors from the admission gold table while reporting the isolation."""
-    existing = [column for column in leakage_columns if column in client_df.columns]
-    return client_df.drop(*existing)
+    """Keep leakage values only under audit-only names, outside admission features."""
+    result = client_df
+    for column in leakage_columns:
+        audit_name = f"audit_only_{column}"
+        if column in result.columns and audit_name in result.columns:
+            raise ValueError(f"No se puede aislar {column}: ya existe {audit_name}")
+        if column in result.columns:
+            result = result.withColumnRenamed(column, audit_name)
+    return result
 
 
 def add_behavioural_ratios(behavioural_df: Any) -> Any:
@@ -373,6 +381,102 @@ def build_behavioural_windows(behavioural_df: Any) -> Any:
     return result.drop("_observation_index")
 
 
+def build_temporal_trends(behavioural_df: Any) -> dict[str, Any]:
+    """Aggregate monthly behavioural indicators into a compact JSON payload."""
+    from pyspark.sql import functions as F
+
+    if "DATE_PARSED" not in behavioural_df.columns:
+        behavioural_df = normalize_behavioural_dates(behavioural_df)
+
+    required_metrics = ("utilization", "atm_ratio", "payment_coverage")
+    missing = [column for column in required_metrics if column not in behavioural_df.columns]
+    if missing:
+        raise ValueError(f"Faltan métricas conductuales para temporal_trends: {missing}")
+
+    monthly_rows = (
+        behavioural_df.withColumn("month", F.date_format("DATE_PARSED", "yyyy-MM"))
+        .groupBy("month")
+        .agg(
+            F.count(F.lit(1)).alias("observations"),
+            F.avg("utilization").alias("utilization_mean"),
+            F.avg("atm_ratio").alias("atm_ratio_mean"),
+            F.avg("payment_coverage").alias("payment_coverage_mean"),
+        )
+        .orderBy("month")
+        .collect()
+    )
+
+    return {
+        "source": "BEHAVIOURAL.csv",
+        "date_column": "DATE",
+        "date_format": "yyyy-MM-dd",
+        "aggregation": "calendar month",
+        "monthly": [row.asDict() for row in monthly_rows],
+    }
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert Spark/Python values to strict JSON-compatible primitives."""
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    if hasattr(value, "asDict"):
+        return _json_safe(value.asDict(recursive=True))
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def write_json(path: str | Path, payload: dict[str, Any]) -> None:
+    """Write UTF-8 strict JSON, creating the parent directory if needed."""
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8", newline="\n") as json_file:
+        json.dump(_json_safe(payload), json_file, ensure_ascii=False, indent=2, allow_nan=False)
+        json_file.write("\n")
+
+
+def write_gold_outputs(
+    client_df: Any,
+    behavioural_df: Any,
+    quality_report: dict[str, Any],
+    temporal_trends: dict[str, Any],
+    config: dict[str, Any],
+) -> dict[str, str]:
+    """Persist Gold Parquet datasets and serving audit/trend JSON artefacts."""
+    gold_dir = Path(config["paths"]["gold_dir"])
+    serving_dir = Path(config["paths"]["serving_dir"])
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    serving_dir.mkdir(parents=True, exist_ok=True)
+
+    client_path = gold_dir / "gold_client.parquet"
+    behavioural_path = gold_dir / "gold_behavioural_windows.parquet"
+    quality_path = serving_dir / "data_quality_report.json"
+    trends_path = serving_dir / "temporal_trends.json"
+
+    client_df.write.mode("overwrite").parquet(str(client_path))
+    behavioural_df.write.mode("overwrite").parquet(str(behavioural_path))
+    write_json(quality_path, quality_report)
+    write_json(trends_path, temporal_trends)
+
+    return {
+        "gold_client": str(client_path),
+        "gold_behavioural_windows": str(behavioural_path),
+        "data_quality_report": str(quality_path),
+        "temporal_trends": str(trends_path),
+    }
+
+
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Load both source CSVs using the schemas defined by the project spec."""
     from pyspark.sql import functions as F
@@ -406,14 +510,27 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         client_df = isolate_leakage(client_df, leakage_columns)
         quality_report["leakage_audit"] = {
             "source_columns_detected": present_before_isolation,
-            "columns_removed_from_gold_client": present_before_isolation,
-            "columns_remaining_in_gold_client": [
+            "columns_removed_from_admission_features": present_before_isolation,
+            "audit_only_columns_preserved": [
+                f"audit_only_{column}"
+                for column in present_before_isolation
+                if f"audit_only_{column}" in client_df.columns
+            ],
+            "leakage_columns_remaining_unprefixed": [
                 column for column in leakage_columns if column in client_df.columns
             ],
             "has_card_cohort_available": "has_card" in client_df.columns,
         }
 
         behavioural_df = build_behavioural_windows(behavioural_df)
+        temporal_trends = build_temporal_trends(behavioural_df)
+        output_paths = write_gold_outputs(
+            client_df,
+            behavioural_df,
+            quality_report,
+            temporal_trends,
+            config,
+        )
 
         LOGGER.info(
             "CSV auditados: clientes=%d filas, behavioral=%d filas, cobertura=%.2f%%, fechas inválidas=%d",
@@ -432,6 +549,7 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             client_df.where(F.col("has_card") == True).count(),
             client_df.where(F.col("has_card") == False).count(),
         )
+        LOGGER.info("Capa 1 completada. Artefactos escritos: %s", output_paths)
     finally:
         spark.stop()
 
