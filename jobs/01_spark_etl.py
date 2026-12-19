@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -173,11 +174,15 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
 
 
 def create_spark(app_name: str = "FinPlus-Capa1-ETL") -> SparkSession:
-    """Crea la sesión de Spark con zona horaria UTC y timestamps reproducibles."""
+    """Crea la sesión de Spark con zona horaria UTC y límites de memoria seguros."""
+    driver_memory = os.environ.get("SPARK_DRIVER_MEMORY", "3g")
+    shuffle_partitions = os.environ.get("SPARK_SHUFFLE_PARTITIONS", "32")
     return (
         SparkSession.builder.appName(app_name)
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.parquet.outputTimestampType", "TIMESTAMP_MICROS")
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.sql.shuffle.partitions", shuffle_partitions)
         .getOrCreate()
     )
 
@@ -689,6 +694,7 @@ def write_gold_outputs(
     temporal_trends: dict[str, Any],
     config: dict[str, Any],
     model_features: DataFrame | None = None,
+    write_behavioural: bool = True,
 ) -> dict[str, str]:
     """Valida y persiste las tablas Gold en Parquet y los reportes JSON en serving."""
     gold_dir = Path(config["paths"]["gold_dir"])
@@ -711,7 +717,8 @@ def write_gold_outputs(
     if model_features is not None:
         paths["gold_model_features"] = str(gold_dir / "gold_model_features.parquet")
     client_df.write.mode("overwrite").parquet(paths["gold_client"])
-    behavioural_df.write.mode("overwrite").parquet(paths["gold_behavioural_windows"])
+    if write_behavioural:
+        behavioural_df.write.mode("overwrite").parquet(paths["gold_behavioural_windows"])
     if model_features is not None:
         model_features.write.mode("overwrite").parquet(paths["gold_model_features"])
     write_json(paths["data_quality_report"], quality_report)
@@ -748,8 +755,8 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             "has_card_cohort_available": "has_card" in gold_client.columns,
         }
 
-        gold_behavioural = build_behavioural_windows(behavioural_df).cache()
-        gold_model_features = build_model_features(gold_client, behavioural_df).cache()
+        gold_behavioural = build_behavioural_windows(behavioural_df)
+        gold_model_features = build_model_features(gold_client, behavioural_df)
         quality_report["onnx_model_compatibility"] = {
             "static_feature_count": len(MODEL_STATIC_FEATURES),
             "card_feature_count": len(MODEL_CARD_FEATURES),
@@ -759,12 +766,20 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
             "training_notebook_combined_scoring": "missing REACTIVE_SCORING is imputed to 0 before weighting; kept separate from the null-safe Gold feature",
             "leakage_excluded": "BEHAVIORAL_SCORING",
         }
+
+        gold_dir = Path(config["paths"]["gold_dir"])
+        gold_behav_path = gold_dir / "gold_behavioural_windows.parquet"
+        gold_dir.mkdir(parents=True, exist_ok=True)
+        gold_behavioural.write.mode("overwrite").parquet(str(gold_behav_path))
+
+        gold_behavioural_for_trends = spark.read.parquet(str(gold_behav_path))
         temporal_trends = build_temporal_trends(
-            gold_behavioural, client_df=gold_client, id_col=id_col, target_col=target_col
+            gold_behavioural_for_trends, client_df=gold_client, id_col=id_col, target_col=target_col
         )
         output_paths = write_gold_outputs(
-            gold_client, gold_behavioural, quality_report, temporal_trends, config,
+            gold_client, gold_behavioural_for_trends, quality_report, temporal_trends, config,
             model_features=gold_model_features,
+            write_behavioural=False,
         )
 
         cohort_counts = {

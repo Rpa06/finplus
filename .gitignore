@@ -1,2 +1,7 @@
+data/
 data/raw/
 artifacts/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
