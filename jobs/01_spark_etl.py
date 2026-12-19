@@ -1,34 +1,135 @@
-"""Entry point for the FinPlus Spark ETL job."""
+"""Capa 1 — ETL y Feature Store en PySpark para FinPlus FRL-Engine.
+
+Lee CLIENTS.csv y BEHAVIOURAL.csv con esquemas explícitos tipados, audita la
+calidad de datos frente a Data_Dictionary.xlsx, aísla BEHAVIORAL_SCORING para
+evitar fuga de información (data leakage), calcula variables estáticas y
+ventanas temporales móviles (3, 6 y 12 meses) y guarda los artefactos Gold y
+los JSON de auditoría/tendencias.
+"""
 
 from __future__ import annotations
 
-import logging
-import csv
 import json
+import logging
 import math
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+import yaml
+from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "pipeline_config.yaml"
 
+# Esquemas explícitos tipados (verificados contra CLIENTS.csv, BEHAVIOURAL.csv y Data_Dictionary.xlsx)
+CLIENT_SCHEMA = T.StructType(
+    [
+        T.StructField("CLIENT_ID", T.StringType(), True),
+        T.StructField("NON_COMPLIANT_CONTRACT", T.IntegerType(), True),
+        T.StructField("NAME_PRODUCT_TYPE", T.StringType(), True),
+        T.StructField("GENDER", T.StringType(), True),
+        T.StructField("TOTAL_INCOME", T.DoubleType(), True),
+        T.StructField("AMOUNT_PRODUCT", T.DoubleType(), True),
+        T.StructField("INSTALLMENT", T.DoubleType(), True),
+        T.StructField("EDUCATION", T.StringType(), True),
+        T.StructField("MARITAL_STATUS", T.StringType(), True),
+        T.StructField("HOME_SITUATION", T.StringType(), True),
+        T.StructField("REGION_SCORE", T.DoubleType(), True),
+        T.StructField("AGE_IN_YEARS", T.DoubleType(), True),
+        T.StructField("JOB_SENIORITY", T.DoubleType(), True),
+        T.StructField("HOME_SENIORITY", T.DoubleType(), True),
+        T.StructField("LAST_UPDATE", T.DoubleType(), True),
+        T.StructField("OWN_INSURANCE_CAR", T.StringType(), True),
+        T.StructField("CAR_AGE", T.DoubleType(), True),
+        T.StructField("FAMILY_SIZE", T.DoubleType(), True),
+        T.StructField("REACTIVE_SCORING", T.DoubleType(), True),
+        T.StructField("PROACTIVE_SCORING", T.DoubleType(), True),
+        T.StructField("BEHAVIORAL_SCORING", T.DoubleType(), True),
+        T.StructField("DAYS_LAST_INFO_CHANGE", T.DoubleType(), True),
+        T.StructField("NUMBER_OF_PRODUCTS", T.DoubleType(), True),
+        T.StructField("OCCUPATION", T.StringType(), True),
+        T.StructField("DIGITAL_CLIENT", T.IntegerType(), True),
+        T.StructField("HOME_OWNER", T.StringType(), True),
+        T.StructField("EMPLOYER_ORGANIZATION_TYPE", T.StringType(), True),
+        T.StructField("CURRENCY", T.StringType(), True),
+        T.StructField("NUM_PREVIOUS_LOAN_APP", T.DoubleType(), True),
+        T.StructField("LOAN_ANNUITY_PAYMENT_MAX", T.DoubleType(), True),
+        T.StructField("LOAN_ANNUITY_PAYMENT_MIN", T.DoubleType(), True),
+        T.StructField("LOAN_ANNUITY_PAYMENT_SUM", T.DoubleType(), True),
+        T.StructField("LOAN_APPLICATION_AMOUNT_MAX", T.DoubleType(), True),
+        T.StructField("LOAN_APPLICATION_AMOUNT_MIN", T.DoubleType(), True),
+        T.StructField("LOAN_APPLICATION_AMOUNT_SUM", T.DoubleType(), True),
+        T.StructField("LOAN_CREDIT_GRANTED_MAX", T.DoubleType(), True),
+        T.StructField("LOAN_CREDIT_GRANTED_MIN", T.DoubleType(), True),
+        T.StructField("LOAN_CREDIT_GRANTED_SUM", T.DoubleType(), True),
+        T.StructField("LOAN_VARIABLE_RATE_MAX", T.DoubleType(), True),
+        T.StructField("LOAN_VARIABLE_RATE_MIN", T.DoubleType(), True),
+        T.StructField("NUM_STATUS_ANNULLED", T.DoubleType(), True),
+        T.StructField("NUM_STATUS_AUTHORIZED", T.DoubleType(), True),
+        T.StructField("NUM_STATUS_DENIED", T.DoubleType(), True),
+        T.StructField("NUM_STATUS_NOT_USED", T.DoubleType(), True),
+        T.StructField("NUM_FLAG_INSURED", T.DoubleType(), True),
+    ]
+)
+
+# Se conserva DATE como StringType para parsearla y auditar formatos inválidos.
+# Nota: el CSV real escribe CREDICT_CARD_BALANCE (errata frente al diccionario).
+BEHAVIOURAL_SCHEMA = T.StructType(
+    [
+        T.StructField("CONTRACT_ID", T.StringType(), True),
+        T.StructField("CLIENT_ID", T.StringType(), True),
+        T.StructField("DATE", T.StringType(), True),
+        T.StructField("CREDICT_CARD_BALANCE", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_LIMIT", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_DRAWINGS_ATM", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_DRAWINGS", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_DRAWINGS_POS", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_DRAWINGS_OTHER", T.DoubleType(), True),
+        T.StructField("CREDIT_CARD_PAYMENT", T.DoubleType(), True),
+        T.StructField("NUMBER_DRAWINGS_ATM", T.DoubleType(), True),
+        T.StructField("NUMBER_DRAWINGS", T.IntegerType(), True),
+        T.StructField("NUMBER_INSTALMENTS", T.DoubleType(), True),
+        T.StructField("CURRENCY", T.StringType(), True),
+    ]
+)
+
+AUDIT_NUMERIC_COLS = (
+    "AMOUNT_PRODUCT",
+    "TOTAL_INCOME",
+    "INSTALLMENT",
+    "REACTIVE_SCORING",
+    "PROACTIVE_SCORING",
+    "BEHAVIORAL_SCORING",
+    "JOB_SENIORITY",
+    "LAST_UPDATE",
+)
+
+DICTIONARY_DISCREPANCIES = [
+    "Nombre de archivo: el diccionario indica CLIENT.CSV/BEHAVIOURAL.CSV; los archivos reales son CLIENTS.csv/BEHAVIOURAL.csv.",
+    "Errata de columna: el diccionario nombra CREDIT_CARD_BALANCE; BEHAVIOURAL.csv la contiene como CREDICT_CARD_BALANCE.",
+    "Formato de fecha: el diccionario describe BEHAVIOURAL.DATE como dd/mm/YYY (dd/mm/YY en inglés); el 100% observado sigue yyyy-MM-dd.",
+    "Valores de producto: el diccionario indica producto1/producto2; CLIENTS.csv contiene PRODUCT 1 / PRODUCT 2.",
+    "Campos de 'Previous Debt': es una categoría (Information type) del diccionario; las métricas base (LOAN_ANNUITY_PAYMENT, LOAN_APPLICATION_AMOUNT, LOAN_CREDIT_GRANTED, LOAN_VARIABLE_RATE) vienen desagregadas con sufijos _MIN, _MAX y _SUM.",
+    "LAST_UPDATE es un número de días desde la última actualización demográfica; no se interpreta como fecha.",
+    "BEHAVIORAL_SCORING es un análisis a posteriori según Data_Dictionary.xlsx; se aísla como audit_only_BEHAVIORAL_SCORING.",
+]
+
 
 def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
-    """Load pipeline settings from the project's YAML configuration."""
-    import yaml
-
-    with config_path.open("r", encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)
-
+    """Carga la configuración YAML del pipeline."""
+    with config_path.open("r", encoding="utf-8") as fh:
+        config = yaml.safe_load(fh)
     if not isinstance(config, dict):
         raise ValueError(f"La configuración debe ser un mapa YAML: {config_path}")
     return config
 
 
-def build_spark(app_name: str = "FinPlus-Capa1-ETL"):
-    """Create the Spark session with deterministic session settings."""
-    from pyspark.sql import SparkSession
-
+def create_spark(app_name: str = "FinPlus-Capa1-ETL") -> SparkSession:
+    """Crea la sesión de Spark con zona horaria UTC y timestamps reproducibles."""
     return (
         SparkSession.builder.appName(app_name)
         .config("spark.sql.session.timeZone", "UTC")
@@ -37,389 +138,324 @@ def build_spark(app_name: str = "FinPlus-Capa1-ETL"):
     )
 
 
-def build_csv_schema(csv_path: str | Path) -> Any:
-    """Build an explicit all-string Spark schema from a CSV header.
-
-    The authoritative data dictionary and raw CSVs are not in the repository.
-    Keeping source values as strings avoids guessing types or dropping fields;
-    typed casting and date normalization can follow after the schema audit.
-    """
+def read_csv_with_schema(spark: SparkSession, csv_path: str | Path, schema: T.StructType) -> DataFrame:
+    """Lee un CSV con esquema explícito y modo FAILFAST (sin inferSchema)."""
     path = Path(csv_path)
     if not path.is_file():
         raise FileNotFoundError(f"No se encontró el CSV requerido: {path}")
-
-    with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
-        header = next(csv.reader(csv_file), None)
-
-    if not header or any(not name.strip() for name in header):
-        raise ValueError(f"El CSV no contiene un encabezado válido: {path}")
-    if len(set(header)) != len(header):
-        raise ValueError(f"El encabezado contiene nombres de columna duplicados: {path}")
-
-    from pyspark.sql.types import StringType, StructField, StructType
-
-    return StructType([StructField(name, StringType(), nullable=True) for name in header])
-
-
-def build_source_schemas(client_csv: str | Path, behavioural_csv: str | Path) -> tuple[Any, Any]:
-    """Build explicit schemas for the two configured source CSV files."""
-    return build_csv_schema(client_csv), build_csv_schema(behavioural_csv)
-
-
-def read_explicit_csv(spark: Any, csv_path: str | Path, schema: Any):
-    """Read a headered CSV with a caller-provided schema and strict parsing."""
-    path = Path(csv_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"No se encontró el CSV requerido: {path}")
-
-    dataframe = (
+    return (
         spark.read.option("header", "true")
         .option("inferSchema", "false")
-        .option("enforceSchema", "false")
         .option("mode", "FAILFAST")
-        .option("multiLine", "true")
         .schema(schema)
         .csv(str(path))
     )
-    return dataframe
 
 
-def normalize_behavioural_dates(behavioural_df: Any) -> Any:
-    """Parse the observed ISO date and retain the original DATE source value."""
-    from pyspark.sql import functions as F
-
-    if "DATE" not in behavioural_df.columns:
-        raise ValueError("BEHAVIOURAL.csv no contiene la columna DATE")
-
-    return behavioural_df.withColumn(
-        "DATE_PARSED", F.to_date(F.trim(F.col("DATE")), "yyyy-MM-dd")
-    )
+def safe_div(numerator: str, denominator: str):
+    """Divide dos columnas devolviendo null si algún operando es null o el divisor es 0."""
+    num = F.col(numerator).cast("double")
+    den = F.col(denominator).cast("double")
+    return F.when(num.isNull() | den.isNull() | (den == 0), F.lit(None).cast("double")).otherwise(num / den)
 
 
-def _column_profile(dataframe: Any, column: str, cast_type: str = "double") -> dict[str, Any]:
-    """Summarize nulls, parse failures and numeric range without collecting rows."""
-    from pyspark.sql import functions as F
-
-    total = dataframe.count()
-    if column not in dataframe.columns:
-        return {"present": False, "row_count": total}
-
-    raw = F.trim(F.col(column))
-    parsed = raw.cast(cast_type)
-    row = dataframe.agg(
-        F.count(F.when(F.col(column).isNull() | (raw == ""), 1)).alias("missing_count"),
-        F.count(F.when(raw.isNotNull() & (raw != "") & parsed.isNull(), 1)).alias("invalid_count"),
-        F.min(parsed).alias("minimum"),
-        F.max(parsed).alias("maximum"),
-    ).first()
-    return {"present": True, "row_count": total, **row.asDict()}
+def parse_behavioural_dates(behavioural_df: DataFrame) -> DataFrame:
+    """Conserva DATE original y añade DATE_PARSED en formato yyyy-MM-dd."""
+    return behavioural_df.withColumn("DATE_PARSED", F.to_date(F.trim(F.col("DATE")), "yyyy-MM-dd"))
 
 
-def audit_source_quality(client_df: Any, behavioural_df: Any, config: dict[str, Any]) -> dict[str, Any]:
-    """Audit source schemas, identifiers, target/ranges, joins and source dates."""
-    from pyspark.sql import functions as F
-
+def audit_quality(client_df: DataFrame, behavioural_df: DataFrame, config: dict[str, Any]) -> dict[str, Any]:
+    """Ejecuta controles de esquema, unicidad, nulos, rangos, fechas y tasa de cruce."""
     id_col = config["governance"]["id_col"]
     target_col = config["governance"]["target_col"]
-    if id_col not in client_df.columns or id_col not in behavioural_df.columns:
-        raise ValueError(f"La columna de cruce requerida {id_col} debe estar en ambas fuentes")
-    if target_col not in client_df.columns:
-        raise ValueError(f"La variable objetivo {target_col} no está en CLIENTS.csv")
-    if "DATE_PARSED" not in behavioural_df.columns:
-        behavioural_df = normalize_behavioural_dates(behavioural_df)
 
-    client_rows = client_df.count()
-    behavioural_rows = behavioural_df.count()
-    client_ids = client_df.select(id_col).distinct()
-    behavioural_ids = behavioural_df.select(id_col).distinct()
-    unique_client_ids = client_ids.where(F.col(id_col).isNotNull()).count()
-    unique_behavioural_ids = behavioural_ids.where(F.col(id_col).isNotNull()).count()
-    duplicate_client_rows = (
-        client_df.where(F.col(id_col).isNotNull())
-        .groupBy(id_col)
-        .count()
-        .where(F.col("count") > 1)
-        .agg(F.sum(F.col("count") - 1).alias("duplicate_rows"))
-        .first()["duplicate_rows"]
-        or 0
-    )
-    matching_clients = client_ids.join(behavioural_ids, id_col, "inner").count()
+    if "DATE_PARSED" not in behavioural_df.columns:
+        behavioural_df = parse_behavioural_dates(behavioural_df)
+
+    # Perfil de clientes en una sola pasada de agregación
+    client_exprs = [
+        F.count("*").alias("row_count"),
+        F.count(id_col).alias("non_null_ids"),
+        F.countDistinct(id_col).alias("unique_ids"),
+        F.count(F.when(F.col(target_col).isin(0, 1), 1)).alias("valid_target_count"),
+    ]
+    for col_name in AUDIT_NUMERIC_COLS:
+        if col_name in client_df.columns:
+            client_exprs.extend(
+                [
+                    F.count(F.when(F.col(col_name).isNull(), 1)).alias(f"{col_name}__nulls"),
+                    F.min(col_name).alias(f"{col_name}__min"),
+                    F.max(col_name).alias(f"{col_name}__max"),
+                ]
+            )
+    c_stats = client_df.agg(*client_exprs).first().asDict()
 
     target_counts = {
         str(row[target_col]): row["count"]
         for row in client_df.groupBy(target_col).count().collect()
     }
-    valid_target_count = client_df.where(
-        F.trim(F.col(target_col)).isin("0", "1")
-    ).count()
 
-    numeric_profiles = {
-        column: _column_profile(client_df, column)
-        for column in (
-            "AMOUNT_PRODUCT",
-            "TOTAL_INCOME",
-            "INSTALLMENT",
-            "REACTIVE_SCORING",
-            "PROACTIVE_SCORING",
-        )
-        if column in client_df.columns
-    }
-    date_row = behavioural_df.agg(
-        F.count(F.when(F.col("DATE").isNull() | (F.trim(F.col("DATE")) == ""), 1)).alias("missing_count"),
-        F.count(F.when(F.col("DATE").isNotNull() & F.col("DATE_PARSED").isNull(), 1)).alias("invalid_count"),
-        F.min("DATE_PARSED").alias("minimum_date"),
-        F.max("DATE_PARSED").alias("maximum_date"),
+    # Perfil conductual y fechas en una sola pasada
+    b_stats = behavioural_df.agg(
+        F.count("*").alias("row_count"),
+        F.count(id_col).alias("non_null_ids"),
+        F.countDistinct(id_col).alias("unique_ids"),
+        F.count(F.when(F.col("DATE").isNull() | (F.trim(F.col("DATE")) == ""), 1)).alias("date_missing"),
+        F.count(F.when(F.col("DATE").isNotNull() & (F.trim(F.col("DATE")) != "") & F.col("DATE_PARSED").isNull(), 1)).alias("date_invalid"),
+        F.min("DATE_PARSED").alias("min_date"),
+        F.max("DATE_PARSED").alias("max_date"),
     ).first().asDict()
 
+    dup_behav_keys = 0
+    if {"CONTRACT_ID", "DATE_PARSED"}.issubset(behavioural_df.columns):
+        dup_behav_keys = (
+            behavioural_df.groupBy(id_col, "CONTRACT_ID", "DATE_PARSED")
+            .count()
+            .filter(F.col("count") > 1)
+            .count()
+        )
+
+    # Cobertura del cruce CLIENT_ID entre ambas tablas
+    client_ids = client_df.select(id_col).where(F.col(id_col).isNotNull()).distinct()
+    behav_ids = behavioural_df.select(id_col).where(F.col(id_col).isNotNull()).distinct()
+    matched_clients = client_ids.join(behav_ids, on=id_col, how="inner").count()
+    orphan_behav_clients = behav_ids.join(client_ids, on=id_col, how="left_anti").count()
+
+    # Coherencia entre NUM_PREVIOUS_LOAN_APP y la suma de los 4 estados históricos
+    prev_cols = {
+        "NUM_PREVIOUS_LOAN_APP",
+        "NUM_STATUS_ANNULLED",
+        "NUM_STATUS_AUTHORIZED",
+        "NUM_STATUS_DENIED",
+        "NUM_STATUS_NOT_USED",
+    }
+    prev_app_mismatch = None
+    if prev_cols.issubset(client_df.columns):
+        status_sum = (
+            F.col("NUM_STATUS_ANNULLED")
+            + F.col("NUM_STATUS_AUTHORIZED")
+            + F.col("NUM_STATUS_DENIED")
+            + F.col("NUM_STATUS_NOT_USED")
+        )
+        prev_app_mismatch = (
+            client_df.filter(
+                F.col("NUM_PREVIOUS_LOAN_APP").isNotNull()
+                & (F.abs(F.col("NUM_PREVIOUS_LOAN_APP") - status_sum) > 1e-6)
+            ).count()
+        )
+
+    numeric_profiles = {
+        col_name: {
+            "missing_count": c_stats[f"{col_name}__nulls"],
+            "minimum": c_stats[f"{col_name}__min"],
+            "maximum": c_stats[f"{col_name}__max"],
+        }
+        for col_name in AUDIT_NUMERIC_COLS
+        if f"{col_name}__nulls" in c_stats
+    }
+
     return {
-        "source_files": {"client": "CLIENTS.csv", "behavioural": "BEHAVIOURAL.csv"},
-        "schemas": {
-            "client_columns": client_df.columns,
-            "behavioural_columns": [c for c in behavioural_df.columns if c != "DATE_PARSED"],
+        "source_files": {
+            "client": config["paths"]["client_csv"],
+            "behavioural": config["paths"]["behavioural_csv"],
         },
-        "row_counts": {"client": client_rows, "behavioural": behavioural_rows},
+        "row_counts": {"client": c_stats["row_count"], "behavioural": b_stats["row_count"]},
         "identifiers": {
-            "client_unique_non_null": unique_client_ids,
-            "behavioural_unique_non_null": unique_behavioural_ids,
-            "client_duplicate_rows": duplicate_client_rows,
-            "client_null_rows": client_rows - client_df.where(F.col(id_col).isNotNull()).count(),
-            "behavioural_null_rows": behavioural_rows
-            - behavioural_df.where(F.col(id_col).isNotNull()).count(),
-            "matched_unique_clients": matching_clients,
-            "client_to_behavioural_coverage": matching_clients / unique_client_ids
-            if unique_client_ids
-            else 0.0,
+            "client_unique_non_null": c_stats["unique_ids"],
+            "client_duplicate_rows": c_stats["non_null_ids"] - c_stats["unique_ids"],
+            "client_null_rows": c_stats["row_count"] - c_stats["non_null_ids"],
+            "behavioural_unique_non_null": b_stats["unique_ids"],
+            "behavioural_null_rows": b_stats["row_count"] - b_stats["non_null_ids"],
+            "behavioural_duplicate_client_contract_date_keys": dup_behav_keys,
+            "matched_unique_clients": matched_clients,
+            "orphan_behavioural_clients": orphan_behav_clients,
+            "client_to_behavioural_coverage": (
+                matched_clients / c_stats["unique_ids"] if c_stats["unique_ids"] else 0.0
+            ),
         },
         "target": {
             "column": target_col,
             "value_counts": target_counts,
-            "invalid_or_missing_count": client_rows - valid_target_count,
-            "allowed_values": ["0", "1"],
+            "invalid_or_missing_count": c_stats["row_count"] - c_stats["valid_target_count"],
         },
         "numeric_profiles": numeric_profiles,
+        "previous_loan_status_mismatch_rows": prev_app_mismatch,
         "behavioural_date": {
             "column": "DATE",
             "documented_format": "dd/mm/YYY (Data_Dictionary.xlsx)",
             "observed_format": "yyyy-MM-dd",
-            **date_row,
+            "missing_count": b_stats["date_missing"],
+            "invalid_count": b_stats["date_invalid"],
+            "minimum_date": b_stats["min_date"],
+            "maximum_date": b_stats["max_date"],
         },
-        "dictionary_discrepancies": [
-            "El diccionario nombra CLIENT.CSV; el archivo disponible es CLIENTS.csv.",
-            "El diccionario describe BEHAVIOURAL.DATE como dd/mm/YYY; los valores observados siguen yyyy-MM-dd.",
-            "LAST_UPDATE es un número de días desde la última actualización según el diccionario; no se interpreta como fecha.",
-            "No se detectó una columna Previous Debt explícita; sus agregados no se reconstruyen ni se inventan.",
-        ],
+        "dictionary_discrepancies": DICTIONARY_DISCREPANCIES,
     }
 
 
-def safe_numeric_ratio(dataframe: Any, numerator: str, denominator: str, alias: str) -> Any:
-    """Create a ratio only when both source columns exist and denominator is non-zero."""
-    from pyspark.sql import functions as F
+def build_gold_client(
+    client_df: DataFrame,
+    behavioural_df: DataFrame,
+    id_col: str = "CLIENT_ID",
+    leakage_columns: list[str] | None = None,
+) -> DataFrame:
+    """Construye features de admisión, marca la cohorte has_card y aísla columnas con fuga.
 
-    if numerator not in dataframe.columns or denominator not in dataframe.columns:
-        return F.lit(None).cast("double").alias(alias)
+    Nota sobre combined_scoring:
+    - Si existen PROACTIVE_SCORING y REACTIVE_SCORING: 0.6 * PROACTIVE + 0.4 * REACTIVE.
+    - Si falta uno de los dos (REACTIVE_SCORING falta en ~56% de clientes): conserva el disponible.
+    """
+    leakage_columns = leakage_columns or []
 
-    numerator_value = F.col(numerator).cast("double")
-    denominator_value = F.col(denominator).cast("double")
-    return (
-        F.when(
-            F.col(denominator).isNull()
-            | (F.col(denominator).cast("double") == 0),
-            F.lit(None).cast("double"),
-        )
-        .otherwise(numerator_value / denominator_value)
-        .alias(alias)
+    proactive = F.col("PROACTIVE_SCORING").cast("double")
+    reactive = F.col("REACTIVE_SCORING").cast("double")
+    combined = (
+        F.when(proactive.isNotNull() & reactive.isNotNull(), F.lit(0.6) * proactive + F.lit(0.4) * reactive)
+        .otherwise(F.coalesce(proactive, reactive))
     )
 
-
-def add_static_features(client_df: Any) -> Any:
-    """Create admission features without using a posteriori behavioral scoring."""
-    from pyspark.sql import functions as F
-
-    result = client_df
-
-    dti = safe_numeric_ratio(result, "INSTALLMENT", "TOTAL_INCOME", "dti_ratio")
-    result = result.withColumn("dti_ratio", dti)
-
-    denied = F.col("NUM_STATUS_DENIED").cast("double") if "NUM_STATUS_DENIED" in result.columns else F.lit(None).cast("double")
-    authorized = F.col("NUM_STATUS_AUTHORIZED").cast("double") if "NUM_STATUS_AUTHORIZED" in result.columns else F.lit(None).cast("double")
-
-    if "NUM_STATUS_DENIED" in result.columns and "NUM_STATUS_AUTHORIZED" in result.columns:
-        denial_denominator = denied + authorized
-        grant_denominator = denied + authorized
-        result = result.withColumn(
-            "denial_rate",
-            F.when(denial_denominator.isNull() | (denial_denominator == 0), F.lit(None).cast("double"))
-            .otherwise(denied / denial_denominator),
-        ).withColumn(
-            "credit_grant_ratio",
-            F.when(grant_denominator.isNull() | (grant_denominator == 0), F.lit(None).cast("double"))
-            .otherwise(authorized / grant_denominator),
-        )
-    else:
-        result = result.withColumn("denial_rate", F.lit(None).cast("double"))
-        result = result.withColumn("credit_grant_ratio", F.lit(None).cast("double"))
-
-    proactive = F.col("PROACTIVE_SCORING").cast("double") if "PROACTIVE_SCORING" in result.columns else F.lit(0.0)
-    reactive = F.col("REACTIVE_SCORING").cast("double") if "REACTIVE_SCORING" in result.columns else F.lit(0.0)
-
-    return result.withColumn(
-        "combined_scoring",
-        F.lit(0.6) * proactive + F.lit(0.4) * reactive,
+    result = (
+        client_df.withColumn("dti_ratio", safe_div("INSTALLMENT", "TOTAL_INCOME"))
+        .withColumn("denial_rate", safe_div("NUM_STATUS_DENIED", "NUM_PREVIOUS_LOAN_APP"))
+        .withColumn("credit_grant_ratio", safe_div("LOAN_CREDIT_GRANTED_SUM", "LOAN_APPLICATION_AMOUNT_SUM"))
+        .withColumn("combined_scoring", combined)
     )
 
-
-def add_card_cohort(client_df: Any, behavioural_df: Any, id_col: str = "CLIENT_ID") -> Any:
-    """Mark behavioural coverage explicitly; never zero-impute missing card history."""
-    from pyspark.sql import functions as F
-
-    if id_col not in client_df.columns:
-        raise ValueError(f"La columna {id_col} no está en la tabla de clientes")
-    if id_col not in behavioural_df.columns:
-        raise ValueError(f"La columna {id_col} no está en la tabla conductual")
-
-    card_ids = behavioural_df.select(F.col(id_col).alias("_card_client_id")).where(
-        F.col("_card_client_id").isNotNull()
-    ).distinct()
-
-    return (
-        client_df.withColumn("_client_id_for_card_join", F.col(id_col))
-        .join(card_ids, F.col("_client_id_for_card_join") == F.col("_card_client_id"), "left")
+    # Cohorte explícita sin imputar ceros en variables de tarjeta
+    card_ids = (
+        behavioural_df.select(F.col(id_col).alias("_card_client_id"))
+        .where(F.col("_card_client_id").isNotNull())
+        .distinct()
+    )
+    result = (
+        result.join(F.broadcast(card_ids), result[id_col] == card_ids["_card_client_id"], "left")
         .withColumn("has_card", F.col("_card_client_id").isNotNull())
-        .drop("_client_id_for_card_join", "_card_client_id")
+        .drop("_card_client_id")
     )
 
+    # Aislamiento de columnas a posteriori bajo prefijo audit_only_
+    for col_name in leakage_columns:
+        audit_name = f"audit_only_{col_name}"
+        if col_name in result.columns:
+            if audit_name in result.columns:
+                raise ValueError(f"No se puede aislar {col_name}: ya existe {audit_name}")
+            result = result.withColumnRenamed(col_name, audit_name)
 
-def isolate_leakage(client_df: Any, leakage_columns: list[str]) -> Any:
-    """Keep leakage values only under audit-only names, outside admission features."""
-    result = client_df
-    for column in leakage_columns:
-        audit_name = f"audit_only_{column}"
-        if column in result.columns and audit_name in result.columns:
-            raise ValueError(f"No se puede aislar {column}: ya existe {audit_name}")
-        if column in result.columns:
-            result = result.withColumnRenamed(column, audit_name)
     return result
 
 
-def add_behavioural_ratios(behavioural_df: Any) -> Any:
-    """Add monthly card ratios while preserving source columns and missing values.
+def build_behavioural_windows(behavioural_df: DataFrame) -> DataFrame:
+    """Calcula ratios mensuales, ventanas móviles 3/6/12 observaciones y targets t+1."""
+    if "DATE_PARSED" not in behavioural_df.columns:
+        behavioural_df = parse_behavioural_dates(behavioural_df)
 
-    The provided CSV spells the balance field ``CREDICT_CARD_BALANCE``. The
-    alternative dictionary spelling is accepted as well. Payment coverage is
-    defined here as monthly payment divided by the observed statement balance;
-    zero or invalid denominators result in null, never a fabricated zero.
-    """
-    from pyspark.sql import functions as F
-
-    balance_col = next(
-        (name for name in ("CREDICT_CARD_BALANCE", "CREDIT_CARD_BALANCE") if name in behavioural_df.columns),
-        None,
-    )
-    if balance_col is None:
-        raise ValueError("BEHAVIOURAL.csv no contiene CREDICT_CARD_BALANCE/CREDIT_CARD_BALANCE")
-
-    required = ("CREDIT_CARD_LIMIT", "CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS", "CREDIT_CARD_PAYMENT")
-    missing = [column for column in required if column not in behavioural_df.columns]
-    if missing:
-        raise ValueError(f"Faltan columnas para calcular ratios conductuales: {missing}")
-
-    def ratio(numerator: str, denominator: str):
-        numerator_value = F.trim(F.col(numerator)).cast("double")
-        denominator_value = F.trim(F.col(denominator)).cast("double")
-        return F.when(
-            denominator_value.isNull() | (denominator_value == 0) | numerator_value.isNull(),
-            F.lit(None).cast("double"),
-        ).otherwise(numerator_value / denominator_value)
-
-    return (
-        behavioural_df.withColumn("utilization", ratio(balance_col, "CREDIT_CARD_LIMIT"))
-        .withColumn("atm_ratio", ratio("CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS"))
-        .withColumn("payment_coverage", ratio("CREDIT_CARD_PAYMENT", balance_col))
+    balance_col = "CREDICT_CARD_BALANCE" if "CREDICT_CARD_BALANCE" in behavioural_df.columns else "CREDIT_CARD_BALANCE"
+    result = (
+        behavioural_df.withColumn("utilization", safe_div(balance_col, "CREDIT_CARD_LIMIT"))
+        .withColumn("atm_ratio", safe_div("CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS"))
+        .withColumn("payment_coverage", safe_div("CREDIT_CARD_PAYMENT", balance_col))
     )
 
-
-def build_behavioural_windows(behavioural_df: Any) -> Any:
-    """Add 3/6/12-row rolling statistics and next-observation targets.
-
-    Rows are ordered by the parsed monthly DATE within each client and
-    contract. The source remains intact; DATE_PARSED and derived fields are
-    additional columns. A row-based window intentionally models observation
-    periods and does not synthesize missing months.
-    """
-    from pyspark.sql import Window, functions as F
-
-    required = {"CLIENT_ID", "CONTRACT_ID", "DATE"}
-    missing = sorted(required.difference(behavioural_df.columns))
-    if missing:
-        raise ValueError(f"Faltan columnas para las ventanas conductuales: {missing}")
-
-    result = normalize_behavioural_dates(behavioural_df)
-    result = add_behavioural_ratios(result)
-    order_window = Window.partitionBy("CLIENT_ID", "CONTRACT_ID").orderBy("DATE_PARSED")
-    result = result.withColumn("_observation_index", F.row_number().over(order_window))
-    result = result.withColumn(
-        "utilization_t_plus_1", F.lead("utilization", 1).over(order_window)
-    ).withColumn(
-        "payment_coverage_t_plus_1", F.lead("payment_coverage", 1).over(order_window)
+    win_order = Window.partitionBy("CLIENT_ID", "CONTRACT_ID").orderBy("DATE_PARSED")
+    result = (
+        result.withColumn("_obs_idx", F.row_number().over(win_order))
+        .withColumn("utilization_t_plus_1", F.lead("utilization", 1).over(win_order))
+        .withColumn("payment_coverage_t_plus_1", F.lead("payment_coverage", 1).over(win_order))
     )
 
-    metrics = ("utilization", "atm_ratio", "payment_coverage")
     for months in (3, 6, 12):
-        rolling_window = order_window.rowsBetween(-months + 1, 0)
-        for metric in metrics:
+        win_roll = win_order.rowsBetween(-months + 1, 0)
+        for metric in ("utilization", "atm_ratio", "payment_coverage"):
             result = (
-                result.withColumn(f"{metric}_mean_{months}m", F.avg(metric).over(rolling_window))
-                .withColumn(f"{metric}_max_{months}m", F.max(metric).over(rolling_window))
-                .withColumn(f"{metric}_std_{months}m", F.stddev_pop(metric).over(rolling_window))
+                result.withColumn(f"{metric}_mean_{months}m", F.avg(metric).over(win_roll))
+                .withColumn(f"{metric}_max_{months}m", F.max(metric).over(win_roll))
+                .withColumn(f"{metric}_std_{months}m", F.stddev_pop(metric).over(win_roll))
                 .withColumn(
                     f"{metric}_slope_{months}m",
-                    F.regr_slope(F.col(metric), F.col("_observation_index")).over(rolling_window),
+                    F.regr_slope(F.col(metric), F.col("_obs_idx")).over(win_roll),
                 )
             )
 
-    return result.drop("_observation_index")
+    return result.drop("_obs_idx")
 
 
-def build_temporal_trends(behavioural_df: Any) -> dict[str, Any]:
-    """Aggregate monthly behavioural indicators into a compact JSON payload."""
-    from pyspark.sql import functions as F
-
+def build_temporal_trends(
+    behavioural_df: DataFrame,
+    client_df: DataFrame | None = None,
+    id_col: str = "CLIENT_ID",
+    target_col: str = "NON_COMPLIANT_CONTRACT",
+) -> dict[str, Any]:
+    """Agrega métricas conductuales mensuales (global y por cumplimiento contractual)."""
     if "DATE_PARSED" not in behavioural_df.columns:
-        behavioural_df = normalize_behavioural_dates(behavioural_df)
+        behavioural_df = parse_behavioural_dates(behavioural_df)
 
-    required_metrics = ("utilization", "atm_ratio", "payment_coverage")
-    missing = [column for column in required_metrics if column not in behavioural_df.columns]
-    if missing:
-        raise ValueError(f"Faltan métricas conductuales para temporal_trends: {missing}")
+    df = behavioural_df.withColumn("month", F.date_format("DATE_PARSED", "yyyy-MM"))
 
-    monthly_rows = (
-        behavioural_df.withColumn("month", F.date_format("DATE_PARSED", "yyyy-MM"))
-        .groupBy("month")
-        .agg(
-            F.count(F.lit(1)).alias("observations"),
-            F.avg("utilization").alias("utilization_mean"),
-            F.avg("atm_ratio").alias("atm_ratio_mean"),
-            F.avg("payment_coverage").alias("payment_coverage_mean"),
+    monthly = [
+        row.asDict()
+        for row in (
+            df.groupBy("month")
+            .agg(
+                F.count("*").alias("observations"),
+                F.avg("utilization").alias("utilization_mean"),
+                F.avg("atm_ratio").alias("atm_ratio_mean"),
+                F.avg("payment_coverage").alias("payment_coverage_mean"),
+            )
+            .orderBy("month")
+            .collect()
         )
-        .orderBy("month")
-        .collect()
-    )
+    ]
+
+    monthly_by_target: list[dict[str, Any]] = []
+    if client_df is not None and target_col in client_df.columns:
+        targets = client_df.select(id_col, target_col)
+        monthly_by_target = [
+            row.asDict()
+            for row in (
+                df.join(F.broadcast(targets), on=id_col, how="inner")
+                .groupBy("month", target_col)
+                .agg(
+                    F.count("*").alias("observations"),
+                    F.avg("utilization").alias("utilization_mean"),
+                    F.avg("atm_ratio").alias("atm_ratio_mean"),
+                    F.avg("payment_coverage").alias("payment_coverage_mean"),
+                )
+                .orderBy("month", target_col)
+                .collect()
+            )
+        ]
 
     return {
         "source": "BEHAVIOURAL.csv",
         "date_column": "DATE",
         "date_format": "yyyy-MM-dd",
         "aggregation": "calendar month",
-        "monthly": [row.asDict() for row in monthly_rows],
+        "monthly": monthly,
+        "monthly_by_target": monthly_by_target,
     }
 
 
-def _json_safe(value: Any) -> Any:
-    """Convert Spark/Python values to strict JSON-compatible primitives."""
-    from datetime import date, datetime
-    from decimal import Decimal
+def validate_gold_client(client_df: DataFrame, id_col: str, leakage_columns: list[str]) -> dict[str, int]:
+    """Valida unicidad/no nulidad de CLIENT_ID y ausencia de fugas sin prefijo audit_only_."""
+    unprefixed = [col for col in leakage_columns if col in client_df.columns]
+    if unprefixed:
+        raise ValueError(f"Variables con fuga sin prefijo audit_only_ en gold_client: {unprefixed}")
 
+    stats = client_df.agg(
+        F.count("*").alias("row_count"),
+        F.count(id_col).alias("non_null_id_count"),
+        F.countDistinct(id_col).alias("unique_id_count"),
+    ).first().asDict()
+    duplicates = stats["non_null_id_count"] - stats["unique_id_count"]
+    if stats["non_null_id_count"] != stats["row_count"] or duplicates > 0:
+        raise ValueError(
+            f"gold_client debe tener {id_col} no nulo y único por fila ({stats})"
+        )
+    return {**stats, "duplicate_id_count": duplicates}
+
+
+def _json_safe(value: Any) -> Any:
+    """Convierte tipos de Spark/Python a primitivos JSON estrictos (sin NaN/Inf)."""
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float):
@@ -428,129 +464,109 @@ def _json_safe(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, Decimal):
         return float(value) if value.is_finite() else None
-    if hasattr(value, "asDict"):
-        return _json_safe(value.asDict(recursive=True))
     if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
+        return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
+        return [_json_safe(v) for v in value]
     return str(value)
 
 
 def write_json(path: str | Path, payload: dict[str, Any]) -> None:
-    """Write UTF-8 strict JSON, creating the parent directory if needed."""
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8", newline="\n") as json_file:
-        json.dump(_json_safe(payload), json_file, ensure_ascii=False, indent=2, allow_nan=False)
-        json_file.write("\n")
+    """Escribe un JSON UTF-8 estricto creando los directorios necesarios."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8", newline="\n") as fh:
+        json.dump(_json_safe(payload), fh, ensure_ascii=False, indent=2, allow_nan=False)
+        fh.write("\n")
 
 
 def write_gold_outputs(
-    client_df: Any,
-    behavioural_df: Any,
+    client_df: DataFrame,
+    behavioural_df: DataFrame,
     quality_report: dict[str, Any],
     temporal_trends: dict[str, Any],
     config: dict[str, Any],
 ) -> dict[str, str]:
-    """Persist Gold Parquet datasets and serving audit/trend JSON artefacts."""
+    """Valida y persiste las tablas Gold en Parquet y los reportes JSON en serving."""
     gold_dir = Path(config["paths"]["gold_dir"])
     serving_dir = Path(config["paths"]["serving_dir"])
     gold_dir.mkdir(parents=True, exist_ok=True)
     serving_dir.mkdir(parents=True, exist_ok=True)
 
-    client_path = gold_dir / "gold_client.parquet"
-    behavioural_path = gold_dir / "gold_behavioural_windows.parquet"
-    quality_path = serving_dir / "data_quality_report.json"
-    trends_path = serving_dir / "temporal_trends.json"
+    validate_gold_client(
+        client_df,
+        config["governance"]["id_col"],
+        config["governance"].get("leakage_columns", ["BEHAVIORAL_SCORING"]),
+    )
 
-    client_df.write.mode("overwrite").parquet(str(client_path))
-    behavioural_df.write.mode("overwrite").parquet(str(behavioural_path))
-    write_json(quality_path, quality_report)
-    write_json(trends_path, temporal_trends)
-
-    return {
-        "gold_client": str(client_path),
-        "gold_behavioural_windows": str(behavioural_path),
-        "data_quality_report": str(quality_path),
-        "temporal_trends": str(trends_path),
+    paths = {
+        "gold_client": str(gold_dir / "gold_client.parquet"),
+        "gold_behavioural_windows": str(gold_dir / "gold_behavioural_windows.parquet"),
+        "data_quality_report": str(serving_dir / "data_quality_report.json"),
+        "temporal_trends": str(serving_dir / "temporal_trends.json"),
     }
+    client_df.write.mode("overwrite").parquet(paths["gold_client"])
+    behavioural_df.write.mode("overwrite").parquet(paths["gold_behavioural_windows"])
+    write_json(paths["data_quality_report"], quality_report)
+    write_json(paths["temporal_trends"], temporal_trends)
+    return paths
 
 
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
-    """Load both source CSVs using the schemas defined by the project spec."""
-    from pyspark.sql import functions as F
-
+    """Ejecuta el pipeline completo de la Capa 1."""
     config = load_config(config_path)
-    LOGGER.info("Configuración cargada desde %s", config_path)
+    id_col = config["governance"]["id_col"]
+    target_col = config["governance"]["target_col"]
+    leakage_columns = config["governance"].get("leakage_columns", [])
 
-    spark = build_spark()
+    spark = create_spark()
+    client_df = None
+    behavioural_df = None
+    gold_client = None
+    gold_behavioural = None
     try:
-        client_schema, behavioural_schema = build_source_schemas(
-            config["paths"]["client_csv"], config["paths"]["behavioural_csv"]
-        )
-        client_df = read_explicit_csv(spark, config["paths"]["client_csv"], client_schema)
-        behavioural_df = read_explicit_csv(
-            spark, config["paths"]["behavioural_csv"], behavioural_schema
-        )
-        behavioural_df = normalize_behavioural_dates(behavioural_df)
-        quality_report = audit_source_quality(client_df, behavioural_df, config)
+        client_df = read_csv_with_schema(spark, config["paths"]["client_csv"], CLIENT_SCHEMA).cache()
+        behavioural_raw = read_csv_with_schema(spark, config["paths"]["behavioural_csv"], BEHAVIOURAL_SCHEMA)
+        behavioural_df = parse_behavioural_dates(behavioural_raw).cache()
 
-        client_df = add_static_features(client_df)
-        client_df = add_card_cohort(
-            client_df,
-            behavioural_df,
-            id_col=config["governance"]["id_col"],
-        )
+        quality_report = audit_quality(client_df, behavioural_df, config)
 
-        leakage_columns = config["governance"].get("leakage_columns", [])
-        present_before_isolation = [
-            column for column in leakage_columns if column in client_df.columns
-        ]
-        client_df = isolate_leakage(client_df, leakage_columns)
+        present_leakage = [col for col in leakage_columns if col in client_df.columns]
+        gold_client = build_gold_client(client_df, behavioural_df, id_col=id_col, leakage_columns=leakage_columns).cache()
         quality_report["leakage_audit"] = {
-            "source_columns_detected": present_before_isolation,
-            "columns_removed_from_admission_features": present_before_isolation,
-            "audit_only_columns_preserved": [
-                f"audit_only_{column}"
-                for column in present_before_isolation
-                if f"audit_only_{column}" in client_df.columns
-            ],
-            "leakage_columns_remaining_unprefixed": [
-                column for column in leakage_columns if column in client_df.columns
-            ],
-            "has_card_cohort_available": "has_card" in client_df.columns,
+            "source_columns_detected": present_leakage,
+            "audit_only_columns_preserved": [f"audit_only_{col}" for col in present_leakage],
+            "leakage_columns_remaining_unprefixed": [col for col in leakage_columns if col in gold_client.columns],
+            "has_card_cohort_available": "has_card" in gold_client.columns,
         }
 
-        behavioural_df = build_behavioural_windows(behavioural_df)
-        temporal_trends = build_temporal_trends(behavioural_df)
-        output_paths = write_gold_outputs(
-            client_df,
-            behavioural_df,
-            quality_report,
-            temporal_trends,
-            config,
+        gold_behavioural = build_behavioural_windows(behavioural_df).cache()
+        temporal_trends = build_temporal_trends(
+            gold_behavioural, client_df=gold_client, id_col=id_col, target_col=target_col
         )
+        output_paths = write_gold_outputs(gold_client, gold_behavioural, quality_report, temporal_trends, config)
 
+        cohort_counts = {
+            row["has_card"]: row["count"]
+            for row in gold_client.groupBy("has_card").count().collect()
+        }
         LOGGER.info(
-            "CSV auditados: clientes=%d filas, behavioral=%d filas, cobertura=%.2f%%, fechas inválidas=%d",
+            "Auditoría OK: clientes=%d, behavioural=%d, cobertura=%.2f%%, fechas_inválidas=%d",
             quality_report["row_counts"]["client"],
             quality_report["row_counts"]["behavioural"],
             quality_report["identifiers"]["client_to_behavioural_coverage"] * 100,
             quality_report["behavioural_date"]["invalid_count"],
         )
         LOGGER.info(
-            "Columnas cargadas con esquemas explícitos: client=%d, behavioural=%d",
-            len(client_df.columns),
-            len([column for column in behavioural_df.columns if column != "DATE_PARSED"]),
+            "Cohorte tarjeta: has_card=%d, sin_tarjeta=%d",
+            cohort_counts.get(True, 0),
+            cohort_counts.get(False, 0),
         )
-        LOGGER.info(
-            "Features estáticas y cohorte creadas: has_card=%d, sin tarjeta=%d",
-            client_df.where(F.col("has_card") == True).count(),
-            client_df.where(F.col("has_card") == False).count(),
-        )
-        LOGGER.info("Capa 1 completada. Artefactos escritos: %s", output_paths)
+        LOGGER.info("Capa 1 completada. Artefactos: %s", output_paths)
     finally:
+        for df in (gold_behavioural, gold_client, behavioural_df, client_df):
+            if df is not None:
+                df.unpersist()
         spark.stop()
 
 
