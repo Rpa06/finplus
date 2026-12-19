@@ -206,12 +206,16 @@ def test_build_temporal_trends_global_and_by_target(etl, spark):
 
     assert [r["month"] for r in trends["monthly"]] == ["2024-01", "2024-02"]
     assert trends["monthly"][1]["utilization_mean"] == pytest.approx(0.6)
+    monthly = {row["month"]: row for row in trends["monthly"]}
+    assert monthly["2024-01"]["observed_contract_noncompliance_rate"] == pytest.approx(0.0)
+    assert monthly["2024-02"]["observed_noncompliant_clients"] == 1
+    assert monthly["2024-02"]["observed_contract_noncompliance_rate"] == pytest.approx(0.5)
     by_target = {(r["month"], r["NON_COMPLIANT_CONTRACT"]): r for r in trends["monthly_by_target"]}
     assert by_target[("2024-02", 0)]["utilization_mean"] == pytest.approx(0.4)
     assert by_target[("2024-02", 1)]["utilization_mean"] == pytest.approx(0.8)
 
 
-def test_build_model_features_matches_onnx_contract_and_training_snapshot(etl, spark):
+def test_build_model_features_and_mask_missing_future_behavior(etl, spark):
     categorical_features = {
         f"{source}_{category}"
         for source, categories in etl.MODEL_CATEGORICAL_FEATURES.items()
@@ -261,12 +265,15 @@ def test_build_model_features_matches_onnx_contract_and_training_snapshot(etl, s
             "HOME_SITUATION": "Rented apartment",
         }
     )
-    client_df = spark.createDataFrame([first_client, second_client])
+    third_client = dict(first_client)
+    third_client.update({"CLIENT_ID": "c3", "NON_COMPLIANT_CONTRACT": 0})
+    client_df = spark.createDataFrame([first_client, second_client, third_client])
     behavioural_df = spark.createDataFrame(
         [
             ("c1", "2024-01-31", 100.0, 1000.0, 20.0, 100.0, 50.0, 1.0),
             ("c1", "2024-02-29", 200.0, 1000.0, 30.0, 100.0, 100.0, 2.0),
             ("c1", "2024-03-31", 600.0, 1000.0, 40.0, 100.0, 300.0, 3.0),
+            ("c3", "2024-03-31", 500.0, 1000.0, 30.0, 100.0, 250.0, 1.0),
         ],
         [
             "CLIENT_ID", "DATE", "CREDICT_CARD_BALANCE", "CREDIT_CARD_LIMIT",
@@ -285,12 +292,12 @@ def test_build_model_features_matches_onnx_contract_and_training_snapshot(etl, s
 
     rows = {row["CLIENT_ID"]: row.asDict() for row in result.collect()}
     c1 = rows["c1"]
-    assert c1["dti_ratio"] == pytest.approx(1.2)
+    assert c1["dti_ratio"] == pytest.approx(0.1)
     assert c1["product_to_income"] == pytest.approx(0.4)
     assert c1["denial_rate"] == pytest.approx(0.5)
     assert c1["approval_rate"] == pytest.approx(0.5)
-    assert c1["credit_grant_ratio"] == pytest.approx(1.0)
-    assert c1["combined_scoring"] == pytest.approx(0.48)
+    assert c1["credit_grant_ratio"] == pytest.approx(0.0)
+    assert c1["combined_scoring"] == pytest.approx(0.8)
     assert c1["NAME_PRODUCT_TYPE_PRODUCT 1"] == pytest.approx(1.0)
     assert c1["OCCUPATION_Payroll"] == pytest.approx(1.0)
     assert c1["utilization"] == pytest.approx(0.2)
@@ -308,6 +315,9 @@ def test_build_model_features_matches_onnx_contract_and_training_snapshot(etl, s
     assert rows["c2"]["has_card"] == pytest.approx(0.0)
     assert rows["c2"]["utilization"] is None
     assert rows["c2"]["target_util_next"] is None
+    assert rows["c3"]["has_card"] == pytest.approx(1.0)
+    assert rows["c3"]["target_util_next"] is None
+    assert rows["c3"]["target_pay_cov_next"] is None
 
 
 def test_validate_and_write_gold_outputs(etl, spark, tmp_path):

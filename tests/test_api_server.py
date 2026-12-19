@@ -1,4 +1,4 @@
-"""Tests unitarios de la Capa 3 - servicio REST."""
+"""Tests de resumen EDA y consulta de clientes."""
 
 import importlib.util
 import json
@@ -21,114 +21,111 @@ def server_module():
 def _portfolio():
     return [
         {
-            "id": "C1",
-            "target": 1,
-            "product": "PRODUCT 1",
-            "occupation": "Payroll",
-            "digital": 1,
-            "has_card": 1,
-            "amount": 10000.0,
-            "util": 0.8,
-            "atm_ratio": 0.3,
-            "p": 0.4,
-            "el": 4000.0,
-            "savings": 1520.0,
-            "hi_conf": True,
-            "archetype": "Tensión Liquidez ATM",
+            "id": "C1", "target": 1, "product": "PRODUCT 1", "occupation": "Payroll",
+            "sector": "0001",
+            "digital": 1, "has_card": True, "amount": 10000.0, "income": 3000.0,
+            "installment": 450.0, "age": 42, "p": 0.4, "utilization": 0.8,
+            "atm_ratio": 0.3, "payment_coverage": 0.7,
         },
         {
-            "id": "C2",
-            "target": 0,
-            "product": "PRODUCT 2",
-            "occupation": "Students",
-            "digital": 0,
-            "has_card": 0,
-            "amount": 5000.0,
-            "util": None,
-            "atm_ratio": None,
-            "p": 0.1,
-            "el": 500.0,
-            "savings": 0.0,
-            "hi_conf": False,
-            "archetype": "Solo Admisión",
+            "id": "C2", "target": 0, "product": "PRODUCT 2", "occupation": "Students",
+            "sector": "0002",
+            "digital": 0, "has_card": False, "amount": 5000.0, "income": 1200.0,
+            "installment": 150.0, "age": 22, "p": 0.1, "utilization": None,
+            "atm_ratio": None, "payment_coverage": None,
         },
     ]
 
 
-def test_store_filters_summary_and_ranking(server_module, tmp_path):
-    store = server_module.PortfolioStore(tmp_path)
-    (tmp_path / "scored_portfolio.json").write_text(
-        json.dumps(_portfolio()), encoding="utf-8"
+def test_summary_filters_and_eda_charts(server_module, tmp_path):
+    (tmp_path / "scored_portfolio.json").write_text(json.dumps(_portfolio()), encoding="utf-8")
+    (tmp_path / "model_metrics.json").write_text(
+        json.dumps({"model_name": "Lite", "model": {"pr_auc": 0.2}}), encoding="utf-8"
     )
+    store = server_module.PortfolioStore(tmp_path)
 
     summary = store.summary({"product": ["PRODUCT 1"]})
-    assert summary["morosidad_observada"] == 1.0
-    assert summary["exposicion_riesgo"] == 4000.0
-    assert summary["estres_liquidez_tarjetas"] == 1.0
+    charts = store.charts({})
+    result = store.clients({"cohort": ["without_card"], "limit": ["10"]})
+    multi_result = store.filter_portfolio({
+        "product": ["PRODUCT 1", "PRODUCT 2"],
+        "occupation": ["Payroll", "Students"],
+        "digital": ["1", "0"],
+        "cohort": ["with_card", "without_card"],
+    })
 
-    result = store.clients({"cohort": ["sin_tarjeta"], "limit": ["10"]})
+    assert summary["tasa_incumplimiento_observada"] == 1.0
+    assert summary["importe_contratos_incumplidos"] == 10000.0
+    assert summary["scoring_available"] is True
+    assert summary["model_metrics"]["pr_auc"] == 0.2
+    assert charts["by_product"][0]["label"] == "PRODUCT 1"
+    assert charts["by_age"][0]["label"] in {"<25", "35–44"}
+    sectors = {row["label"]: row for row in charts["by_sector"]}
+    contributions = {row["label"]: row for row in charts["by_sector_contribution"]}
+    assert sectors["0001"]["positive_count"] == 1
+    assert sectors["0001"]["count"] == 1
+    assert contributions["0001"]["positive_share"] == 1.0
+    assert contributions["0002"]["positive_share"] == 0.0
     assert result["total"] == 1
     assert result["clients"][0]["id"] == "C2"
+    assert {row["id"] for row in multi_result} == {"C1", "C2"}
+    assert store.client("C1")["income"] == 3000.0
 
 
-def test_store_handles_missing_artifacts(server_module, tmp_path):
-    store = server_module.PortfolioStore(tmp_path)
-    summary = store.summary({})
-    charts = store.charts({})
-    assert summary["total_clientes"] == 0
-    assert charts["temporal"]["monthly"] == []
-    assert charts["matriz_prescriptiva"] == []
-
-
-def test_store_uses_observed_clients_without_claiming_predictions(server_module, tmp_path):
+def test_observed_only_fallback_never_claims_a_score(server_module, tmp_path):
     raw_clients = tmp_path / "CLIENTS.csv"
     raw_clients.write_text(
-        "CLIENT_ID,NON_COMPLIANT_CONTRACT,NAME_PRODUCT_TYPE,OCCUPATION,DIGITAL_CLIENT,AMOUNT_PRODUCT\n"
-        "C1,1,PRODUCT 1,Payroll,1,10000\n"
-        "C2,0,PRODUCT 2,Students,0,5000\n",
+        "CLIENT_ID,NON_COMPLIANT_CONTRACT,NAME_PRODUCT_TYPE,OCCUPATION,EMPLOYER_ORGANIZATION_TYPE,DIGITAL_CLIENT,AMOUNT_PRODUCT,TOTAL_INCOME,INSTALLMENT,AGE_IN_YEARS\n"
+        "C1,1,PRODUCT 1,Payroll,0001,1,10000,3000,450,42\n"
+        "C2,0,PRODUCT 2,Students,0002,0,5000,1200,150,22\n",
         encoding="utf-8",
     )
     store = server_module.PortfolioStore(tmp_path / "serving", raw_clients_path=raw_clients)
 
     summary = store.summary({})
-    clients = store.clients({"limit": ["1"]})
     charts = store.charts({})
 
     assert summary["total_clientes"] == 2
-    assert summary["morosidad_observada"] == 0.5
-    assert summary["morosidad_predicha"] is None
+    assert summary["tasa_incumplimiento_observada"] == 0.5
     assert summary["scoring_available"] is False
-    assert summary["importe_cartera"] == 15000.0
-    assert summary["importe_medio"] == 7500.0
-    assert summary["tasa_cliente_digital"] == 0.5
-    assert clients["clients"][0]["id"] == "C1"
-    assert charts["observado_por_ocupacion"][0]["label"] == "Payroll"
-    assert charts["observado_por_producto"][0]["label"] == "PRODUCT 1"
-    assert charts["observado_por_digital"][0]["label"] == "Cliente digital"
+    assert summary["importe_cartera_contractual"] == 15000.0
+    assert charts["by_occupation"][0]["label"] == "Payroll"
     assert store.filter_options()["products"] == ["PRODUCT 1", "PRODUCT 2"]
+    assert store.portfolio[0]["sector"] == "0001"
+    assert charts["by_sector_contribution"][0]["positive_share"] == 1.0
 
 
-def test_simulation_is_bounded_and_uses_client_base(server_module, tmp_path):
+def test_invalid_artifact_is_reported_instead_of_silently_ignored(server_module, tmp_path):
+    (tmp_path / "scored_portfolio.json").write_text("{broken", encoding="utf-8")
     store = server_module.PortfolioStore(tmp_path)
-    (tmp_path / "scored_portfolio.json").write_text(
-        json.dumps(_portfolio()), encoding="utf-8"
-    )
 
-    result = store.simulate({
-        "client_id": "C1",
-        "utilization_delta": 0.2,
-        "atm_ratio_delta": 0.1,
-        "payment_coverage_delta": 0.0,
-    })
-    assert result["base_probability"] == 0.4
-    assert result["probability"] == pytest.approx(0.545)
-    assert 0.0 <= result["probability"] <= 1.0
+    with pytest.raises(RuntimeError, match="No se pudo leer el artefacto"):
+        _ = store.portfolio
 
 
-def test_dashboard_is_served_at_root(server_module):
+def test_dashboard_has_business_disclaimer_and_no_simulator(server_module):
     dashboard = ROOT / "app" / "dashboard.html"
-    assert dashboard.is_file()
     html = dashboard.read_text(encoding="utf-8")
-    assert "FinPlus" in html
-    assert "/api/summary" in html
-    assert "/api/simulate" in html
+    assert "NON_COMPLIANT_CONTRACT" in html
+    assert "/api/client" in html
+    assert "simulat" not in html.lower()
+    assert "no demuestra mora futura" in html.lower()
+    assert "Clientes con incumplimiento observado" in html
+    assert "Participación del segmento en el incumplimiento total" in html
+    assert '<div class="card-pair">' in html
+    assert 'draw(id,"pie"' in html
+    assert "observed_contract_noncompliance_rate" in html
+    assert "No representa mora mensual" in html
+    assert (
+        html.index('id="behaviorChart"')
+        < html.index('id="temporalChart"')
+        < html.index('<div class="card-pair">')
+    )
+    assert "¿Qué significa el score?" in html
+    assert "Mejor que referencia" in html
+    assert "y1:" not in html
+    assert "multiselección" in html
+    assert "params.append(key,input.value)" in html
+    assert 'indexAxis:"y"' not in html
+    assert 'type="checkbox"' in html
+    assert 'labels = ordered.map(r=>r.label)' in html

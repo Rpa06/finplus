@@ -25,6 +25,7 @@ from pyspark.sql import types as T
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "pipeline_config.yaml"
+GOLD_SCHEMA_VERSION = "3"
 
 # Esquemas explícitos tipados (verificados contra CLIENTS.csv, BEHAVIOURAL.csv y Data_Dictionary.xlsx)
 CLIENT_SCHEMA = T.StructType(
@@ -119,9 +120,8 @@ DICTIONARY_DISCREPANCIES = [
     "BEHAVIORAL_SCORING es un análisis a posteriori según Data_Dictionary.xlsx; se aísla como audit_only_BEHAVIORAL_SCORING.",
 ]
 
-# Orden fijado por el contrato ONNX exportado desde
-# mimic/FinPlus_Train_Export_ONNX.ipynb. Se mantiene aquí para que la capa ETL
-# entregue una matriz reproducible aunque cambie el orden físico del Parquet.
+# Orden fijo de features para que el entrenamiento sea reproducible aunque
+# cambie el orden físico del Parquet.
 MODEL_STATIC_FEATURES = (
     "GENDER", "TOTAL_INCOME", "AMOUNT_PRODUCT", "INSTALLMENT", "REGION_SCORE",
     "AGE_IN_YEARS", "JOB_SENIORITY", "HOME_SENIORITY", "LAST_UPDATE",
@@ -394,11 +394,10 @@ def build_gold_client(
 
 
 def build_model_features(client_df: DataFrame, behavioural_df: DataFrame) -> DataFrame:
-    """Construye las 64+8 entradas en el mismo formato usado al entrenar FinPlusRiskNet.
+    """Construye una fila de features estáticas y conductuales por cliente.
 
-    Conserva las features de Gold actuales y crea aquí las transformaciones específicas
-    del notebook. El corte de tarjeta replica su estrategia: último mes disponible como
-    target y penúltimo mes como entrada cuando hay al menos dos observaciones.
+    Usa la observación más reciente disponible como entrada y la siguiente
+    observación real como target conductual cuando existe.
     """
     categorical_feature_names = {
         f"{source}_{category}"
@@ -421,24 +420,27 @@ def build_model_features(client_df: DataFrame, behavioural_df: DataFrame) -> Dat
     if missing_categories:
         raise ValueError(f"Faltan columnas categóricas requeridas por el contrato ONNX: {sorted(missing_categories)}")
 
-    def notebook_ratio(numerator: str, denominator: str):
+    def feature_ratio(numerator: str, denominator: str):
         num = F.coalesce(F.col(numerator).cast("double"), F.lit(0.0))
         den = F.coalesce(F.col(denominator).cast("double"), F.lit(0.0))
         return F.when(den > 0, num / den).otherwise(F.lit(0.0))
 
     engineered = {
-        "dti_ratio": notebook_ratio("INSTALLMENT", "TOTAL_INCOME") * F.lit(12.0),
-        "product_to_income": notebook_ratio("AMOUNT_PRODUCT", "TOTAL_INCOME"),
-        "denial_rate": notebook_ratio("NUM_STATUS_DENIED", "NUM_PREVIOUS_LOAN_APP"),
-        "approval_rate": notebook_ratio("NUM_STATUS_AUTHORIZED", "NUM_PREVIOUS_LOAN_APP"),
-        # En el notebook se leen LOAN_APPLICATION_AMOUNT y LOAN_CREDIT_GRANTED,
-        # columnas que no existen en CLIENTS.csv; get_numeric_series las sustituye
-        # por cero y deja esta feature en 1.0 para todas las filas.
-        "credit_grant_ratio": F.lit(1.0),
-        # El notebook imputa REACTIVE_SCORING nulo a cero antes de ponderar.
+        "dti_ratio": feature_ratio("INSTALLMENT", "TOTAL_INCOME"),
+        "product_to_income": feature_ratio("AMOUNT_PRODUCT", "TOTAL_INCOME"),
+        "denial_rate": feature_ratio("NUM_STATUS_DENIED", "NUM_PREVIOUS_LOAN_APP"),
+        "approval_rate": feature_ratio("NUM_STATUS_AUTHORIZED", "NUM_PREVIOUS_LOAN_APP"),
+        "credit_grant_ratio": feature_ratio("LOAN_CREDIT_GRANTED_SUM", "LOAN_APPLICATION_AMOUNT_SUM"),
         "combined_scoring": (
-            F.lit(0.6) * F.coalesce(F.col("PROACTIVE_SCORING").cast("double"), F.lit(0.0))
-            + F.lit(0.4) * F.coalesce(F.col("REACTIVE_SCORING").cast("double"), F.lit(0.0))
+            F.when(
+                F.col("PROACTIVE_SCORING").isNotNull() & F.col("REACTIVE_SCORING").isNotNull(),
+                F.lit(0.6) * F.col("PROACTIVE_SCORING").cast("double")
+                + F.lit(0.4) * F.col("REACTIVE_SCORING").cast("double"),
+            )
+            .otherwise(F.coalesce(
+                F.col("PROACTIVE_SCORING").cast("double"),
+                F.col("REACTIVE_SCORING").cast("double"),
+            ))
         ),
     }
 
@@ -532,8 +534,10 @@ def build_model_features(client_df: DataFrame, behavioural_df: DataFrame) -> Dat
         | ((F.col("_model_month_count") == 1) & (F.col("_model_reverse_rank") == 1))
     ).select(
         "CLIENT_ID", *[F.col(name) for name in MODEL_CARD_FEATURES],
-        F.coalesce(F.col("target_util_next"), F.col("utilization")).alias("target_util_next"),
-        F.coalesce(F.col("target_pay_cov_next"), F.col("payment_coverage")).alias("target_pay_cov_next"),
+        F.when(F.col("_model_month_count") > 1, F.col("target_util_next"))
+        .otherwise(F.lit(None).cast("double")).alias("target_util_next"),
+        F.when(F.col("_model_month_count") > 1, F.col("target_pay_cov_next"))
+        .otherwise(F.lit(None).cast("double")).alias("target_pay_cov_next"),
         F.lit(1.0).alias("_model_has_card"),
     )
 
@@ -615,6 +619,38 @@ def build_temporal_trends(
 
     monthly_by_target: list[dict[str, Any]] = []
     if client_df is not None and target_col in client_df.columns:
+        targets = client_df.select(
+            id_col, F.col(target_col).cast("int").alias("_observed_target")
+        ).where(F.col("_observed_target").isin(0, 1))
+        observed_by_month = (
+            df.select(id_col, "month")
+            .where(F.col("month").isNotNull())
+            .distinct()
+            .join(F.broadcast(targets), on=id_col, how="inner")
+            .groupBy("month")
+            .agg(
+                F.countDistinct(id_col).alias("clients_with_behavior"),
+                F.sum(F.when(F.col("_observed_target") == 1, 1).otherwise(0))
+                .alias("observed_noncompliant_clients"),
+            )
+            .collect()
+        )
+        observed_lookup = {row["month"]: row.asDict() for row in observed_by_month}
+        for row in monthly:
+            observed = observed_lookup.get(row["month"])
+            if observed is None:
+                row["clients_with_behavior"] = 0
+                row["observed_noncompliant_clients"] = 0
+                row["observed_contract_noncompliance_rate"] = None
+            else:
+                client_count = int(observed["clients_with_behavior"])
+                noncompliant_count = int(observed["observed_noncompliant_clients"])
+                row["clients_with_behavior"] = client_count
+                row["observed_noncompliant_clients"] = noncompliant_count
+                row["observed_contract_noncompliance_rate"] = (
+                    noncompliant_count / client_count if client_count else None
+                )
+
         targets = client_df.select(id_col, target_col)
         monthly_by_target = [
             row.asDict()
@@ -636,7 +672,11 @@ def build_temporal_trends(
         "source": "BEHAVIOURAL.csv",
         "date_column": "DATE",
         "date_format": "yyyy-MM-dd",
-        "aggregation": "calendar month",
+        "aggregation": "calendar month; behavioral signals averaged per source row",
+        "monthly_noncompliance_rate": (
+            "Unique active clients in each month with their static observed contract label; "
+            "not a monthly delinquency event rate"
+        ),
         "monthly": monthly,
         "monthly_by_target": monthly_by_target,
     }
@@ -723,12 +763,17 @@ def write_gold_outputs(
         model_features.write.mode("overwrite").parquet(paths["gold_model_features"])
     write_json(paths["data_quality_report"], quality_report)
     write_json(paths["temporal_trends"], temporal_trends)
+    (gold_dir / "_finplus_schema_version").write_text(GOLD_SCHEMA_VERSION, encoding="utf-8")
     return paths
 
 
 def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     """Ejecuta el pipeline completo de la Capa 1."""
     config = load_config(config_path)
+    gold_dir = Path(config["paths"]["gold_dir"])
+    version_path = gold_dir / "_finplus_schema_version"
+    if version_path.is_file():
+        version_path.unlink()
     id_col = config["governance"]["id_col"]
     target_col = config["governance"]["target_col"]
     leakage_columns = config["governance"].get("leakage_columns", [])
@@ -757,13 +802,11 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
 
         gold_behavioural = build_behavioural_windows(behavioural_df)
         gold_model_features = build_model_features(gold_client, behavioural_df)
-        quality_report["onnx_model_compatibility"] = {
+        quality_report["model_features"] = {
             "static_feature_count": len(MODEL_STATIC_FEATURES),
-            "card_feature_count": len(MODEL_CARD_FEATURES),
+            "behavioural_feature_count": len(MODEL_CARD_FEATURES),
             "input_artifact": "gold_model_features.parquet",
-            "temporal_snapshot": "penultimate observation when a client has multiple months; otherwise its only observation",
-            "training_notebook_credit_grant_ratio": "constant 1.0 because the notebook requests two column names absent from CLIENTS.csv",
-            "training_notebook_combined_scoring": "missing REACTIVE_SCORING is imputed to 0 before weighting; kept separate from the null-safe Gold feature",
+            "behavioural_targets": "next observed month only; null when no future observation exists",
             "leakage_excluded": "BEHAVIORAL_SCORING",
         }
 

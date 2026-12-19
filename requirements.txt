@@ -1,10 +1,8 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 pyspark==3.5.1
 pandas==2.2.2
 numpy==1.26.4
 scikit-learn==1.4.2
-lightgbm==4.3.0
-torch==2.2.2
-onnxruntime>=1.22.0
-shap==0.45.0
+torch==2.2.2+cpu
 pyyaml==6.0.1
 pytest==8.1.1

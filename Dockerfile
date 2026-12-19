@@ -13,7 +13,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY config/ config/
 COPY jobs/ jobs/
-COPY modelo/ modelo/
 COPY app/ app/
 COPY tests/ tests/
 
