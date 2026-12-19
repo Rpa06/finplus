@@ -118,6 +118,50 @@ DICTIONARY_DISCREPANCIES = [
     "BEHAVIORAL_SCORING es un análisis a posteriori según Data_Dictionary.xlsx; se aísla como audit_only_BEHAVIORAL_SCORING.",
 ]
 
+# Orden fijado por el contrato ONNX exportado desde
+# mimic/FinPlus_Train_Export_ONNX.ipynb. Se mantiene aquí para que la capa ETL
+# entregue una matriz reproducible aunque cambie el orden físico del Parquet.
+MODEL_STATIC_FEATURES = (
+    "GENDER", "TOTAL_INCOME", "AMOUNT_PRODUCT", "INSTALLMENT", "REGION_SCORE",
+    "AGE_IN_YEARS", "JOB_SENIORITY", "HOME_SENIORITY", "LAST_UPDATE",
+    "OWN_INSURANCE_CAR", "CAR_AGE", "FAMILY_SIZE", "REACTIVE_SCORING",
+    "PROACTIVE_SCORING", "DAYS_LAST_INFO_CHANGE", "NUMBER_OF_PRODUCTS",
+    "DIGITAL_CLIENT", "HOME_OWNER", "EMPLOYER_ORGANIZATION_TYPE", "CURRENCY",
+    "NUM_PREVIOUS_LOAN_APP", "LOAN_ANNUITY_PAYMENT_MAX", "LOAN_ANNUITY_PAYMENT_MIN",
+    "LOAN_ANNUITY_PAYMENT_SUM", "LOAN_APPLICATION_AMOUNT_MAX",
+    "LOAN_APPLICATION_AMOUNT_MIN", "LOAN_APPLICATION_AMOUNT_SUM",
+    "LOAN_CREDIT_GRANTED_MAX", "LOAN_CREDIT_GRANTED_MIN", "LOAN_CREDIT_GRANTED_SUM",
+    "LOAN_VARIABLE_RATE_MAX", "LOAN_VARIABLE_RATE_MIN", "NUM_STATUS_ANNULLED",
+    "NUM_STATUS_AUTHORIZED", "NUM_STATUS_DENIED", "NUM_STATUS_NOT_USED",
+    "NUM_FLAG_INSURED", "dti_ratio", "product_to_income", "denial_rate",
+    "approval_rate", "credit_grant_ratio", "combined_scoring",
+    "NAME_PRODUCT_TYPE_PRODUCT 1", "NAME_PRODUCT_TYPE_PRODUCT 2",
+    "OCCUPATION_Maternity_leave", "OCCUPATION_Payroll", "OCCUPATION_Pension",
+    "OCCUPATION_Students", "OCCUPATION_Unemploy", "MARITAL_STATUS_MISSING",
+    "MARITAL_STATUS_Married", "MARITAL_STATUS_Single",
+    "EDUCATION_Incomplete University", "EDUCATION_MISSING", "EDUCATION_Master/PhD",
+    "EDUCATION_Primary School", "EDUCATION_Secondary",
+    "HOME_SITUATION_Cooperative/Corporation", "HOME_SITUATION_House",
+    "HOME_SITUATION_Living with relative", "HOME_SITUATION_Public housing",
+    "HOME_SITUATION_Rented apartment", "HOME_SITUATION_Small studio",
+)
+MODEL_CARD_FEATURES = (
+    "utilization", "util_mean_3m", "util_max_6m", "atm_ratio",
+    "atm_ratio_mean_3m", "payment_coverage", "pay_cov_mean_3m", "instalments_mean_6m",
+)
+MODEL_CATEGORICAL_FEATURES = {
+    "NAME_PRODUCT_TYPE": ("PRODUCT 1", "PRODUCT 2"),
+    "OCCUPATION": ("Maternity_leave", "Payroll", "Pension", "Students", "Unemploy"),
+    "MARITAL_STATUS": ("MISSING", "Married", "Single"),
+    "EDUCATION": (
+        "Incomplete University", "MISSING", "Master/PhD", "Primary School", "Secondary",
+    ),
+    "HOME_SITUATION": (
+        "Cooperative/Corporation", "House", "Living with relative", "Public housing",
+        "Rented apartment", "Small studio",
+    ),
+}
+
 
 def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     """Carga la configuración YAML del pipeline."""
@@ -344,6 +388,164 @@ def build_gold_client(
     return result
 
 
+def build_model_features(client_df: DataFrame, behavioural_df: DataFrame) -> DataFrame:
+    """Construye las 64+8 entradas en el mismo formato usado al entrenar FinPlusRiskNet.
+
+    Conserva las features de Gold actuales y crea aquí las transformaciones específicas
+    del notebook. El corte de tarjeta replica su estrategia: último mes disponible como
+    target y penúltimo mes como entrada cuando hay al menos dos observaciones.
+    """
+    categorical_feature_names = {
+        f"{source}_{category}"
+        for source, categories in MODEL_CATEGORICAL_FEATURES.items()
+        for category in categories
+    }
+    engineered_feature_names = {
+        "dti_ratio", "product_to_income", "denial_rate", "approval_rate",
+        "credit_grant_ratio", "combined_scoring",
+    }
+    missing_base = {
+        name for name in MODEL_STATIC_FEATURES
+        if name not in categorical_feature_names
+        and name not in engineered_feature_names
+        and name not in client_df.columns
+    }
+    if missing_base:
+        raise ValueError(f"Faltan columnas base requeridas por el contrato ONNX: {sorted(missing_base)}")
+    missing_categories = set(MODEL_CATEGORICAL_FEATURES) - set(client_df.columns)
+    if missing_categories:
+        raise ValueError(f"Faltan columnas categóricas requeridas por el contrato ONNX: {sorted(missing_categories)}")
+
+    def notebook_ratio(numerator: str, denominator: str):
+        num = F.coalesce(F.col(numerator).cast("double"), F.lit(0.0))
+        den = F.coalesce(F.col(denominator).cast("double"), F.lit(0.0))
+        return F.when(den > 0, num / den).otherwise(F.lit(0.0))
+
+    engineered = {
+        "dti_ratio": notebook_ratio("INSTALLMENT", "TOTAL_INCOME") * F.lit(12.0),
+        "product_to_income": notebook_ratio("AMOUNT_PRODUCT", "TOTAL_INCOME"),
+        "denial_rate": notebook_ratio("NUM_STATUS_DENIED", "NUM_PREVIOUS_LOAN_APP"),
+        "approval_rate": notebook_ratio("NUM_STATUS_AUTHORIZED", "NUM_PREVIOUS_LOAN_APP"),
+        # En el notebook se leen LOAN_APPLICATION_AMOUNT y LOAN_CREDIT_GRANTED,
+        # columnas que no existen en CLIENTS.csv; get_numeric_series las sustituye
+        # por cero y deja esta feature en 1.0 para todas las filas.
+        "credit_grant_ratio": F.lit(1.0),
+        # El notebook imputa REACTIVE_SCORING nulo a cero antes de ponderar.
+        "combined_scoring": (
+            F.lit(0.6) * F.coalesce(F.col("PROACTIVE_SCORING").cast("double"), F.lit(0.0))
+            + F.lit(0.4) * F.coalesce(F.col("REACTIVE_SCORING").cast("double"), F.lit(0.0))
+        ),
+    }
+
+    static_exprs = []
+    for feature in MODEL_STATIC_FEATURES:
+        if feature in engineered:
+            static_exprs.append(engineered[feature].cast("double").alias(feature))
+            continue
+
+        category_match = next(
+            ((source, category) for source, categories in MODEL_CATEGORICAL_FEATURES.items()
+             for category in categories if feature == f"{source}_{category}"),
+            None,
+        )
+        if category_match:
+            source, category = category_match
+            category_value = F.coalesce(F.col(source).cast("string"), F.lit("MISSING"))
+            static_exprs.append(
+                F.when(category_value == F.lit(category), F.lit(1.0))
+                .otherwise(F.lit(0.0)).alias(feature)
+            )
+        else:
+            static_exprs.append(F.col(feature).cast("double").alias(feature))
+
+    static_df = client_df.select(
+        "CLIENT_ID",
+        F.col("NON_COMPLIANT_CONTRACT").cast("double").alias("NON_COMPLIANT_CONTRACT"),
+        *static_exprs,
+    )
+
+    if "DATE_PARSED" not in behavioural_df.columns:
+        behavioural_df = parse_behavioural_dates(behavioural_df)
+    balance_col = (
+        "CREDICT_CARD_BALANCE"
+        if "CREDICT_CARD_BALANCE" in behavioural_df.columns
+        else "CREDIT_CARD_BALANCE"
+    )
+    monthly = (
+        behavioural_df.where(F.col("DATE_PARSED").isNotNull())
+        .groupBy("CLIENT_ID", "DATE_PARSED")
+        .agg(
+            *[
+                F.coalesce(F.sum(F.col(column).cast("double")), F.lit(0.0)).alias(alias)
+                for column, alias in (
+                    (balance_col, "_model_balance"),
+                    ("CREDIT_CARD_LIMIT", "_model_limit"),
+                    ("CREDIT_CARD_DRAWINGS_ATM", "_model_atm_drawings"),
+                    ("CREDIT_CARD_DRAWINGS", "_model_drawings"),
+                    ("CREDIT_CARD_PAYMENT", "_model_payment"),
+                )
+            ],
+            F.avg("NUMBER_INSTALMENTS").alias("_model_instalments"),
+        )
+        .withColumn(
+            "utilization",
+            F.when(F.col("_model_limit") > 0,
+                   F.least(F.lit(1.5), F.col("_model_balance") / F.col("_model_limit")))
+            .otherwise(F.lit(0.0)),
+        )
+        .withColumn(
+            "atm_ratio",
+            F.when(F.col("_model_drawings") > 0,
+                   F.col("_model_atm_drawings") / F.col("_model_drawings"))
+            .otherwise(F.lit(0.0)),
+        )
+        .withColumn(
+            "payment_coverage",
+            F.when(F.col("_model_balance") > 0,
+                   F.least(F.lit(1.5), F.col("_model_payment") / F.col("_model_balance")))
+            .otherwise(F.lit(1.0)),
+        )
+    )
+
+    by_client = Window.partitionBy("CLIENT_ID").orderBy("DATE_PARSED")
+    by_client_desc = Window.partitionBy("CLIENT_ID").orderBy(F.col("DATE_PARSED").desc())
+    rolling = by_client.rowsBetween(-2, 0)
+    rolling_six = by_client.rowsBetween(-5, 0)
+    monthly = (
+        monthly.withColumn("util_mean_3m", F.avg("utilization").over(rolling))
+        .withColumn("util_max_6m", F.max("utilization").over(rolling_six))
+        .withColumn("atm_ratio_mean_3m", F.avg("atm_ratio").over(rolling))
+        .withColumn("pay_cov_mean_3m", F.avg("payment_coverage").over(rolling))
+        .withColumn("instalments_mean_6m", F.avg("_model_instalments").over(rolling_six))
+        .withColumn("target_util_next", F.lead("utilization", 1).over(by_client))
+        .withColumn("target_pay_cov_next", F.lead("payment_coverage", 1).over(by_client))
+        .withColumn("_model_reverse_rank", F.row_number().over(by_client_desc))
+        .withColumn("_model_month_count", F.count(F.lit(1)).over(Window.partitionBy("CLIENT_ID")))
+    )
+    snapshot = monthly.where(
+        ((F.col("_model_month_count") > 1) & (F.col("_model_reverse_rank") == 2))
+        | ((F.col("_model_month_count") == 1) & (F.col("_model_reverse_rank") == 1))
+    ).select(
+        "CLIENT_ID", *[F.col(name) for name in MODEL_CARD_FEATURES],
+        F.coalesce(F.col("target_util_next"), F.col("utilization")).alias("target_util_next"),
+        F.coalesce(F.col("target_pay_cov_next"), F.col("payment_coverage")).alias("target_pay_cov_next"),
+        F.lit(1.0).alias("_model_has_card"),
+    )
+
+    result = (
+        static_df.join(snapshot, on="CLIENT_ID", how="left")
+        .withColumn("has_card", F.coalesce(F.col("_model_has_card"), F.lit(0.0)))
+        .drop("_model_has_card")
+    )
+    expected = {"CLIENT_ID", "NON_COMPLIANT_CONTRACT", "has_card", *MODEL_STATIC_FEATURES,
+                *MODEL_CARD_FEATURES, "target_util_next", "target_pay_cov_next"}
+    if set(result.columns) != expected or len(MODEL_STATIC_FEATURES) != 64 or len(MODEL_CARD_FEATURES) != 8:
+        raise ValueError("La tabla de features no coincide con las dimensiones declaradas por el contrato ONNX")
+    if "BEHAVIORAL_SCORING" in result.columns or "audit_only_BEHAVIORAL_SCORING" in result.columns:
+        raise ValueError("BEHAVIORAL_SCORING no puede entrar en la matriz de entrenamiento/inferencia")
+    return result
+
+
 def build_behavioural_windows(behavioural_df: DataFrame) -> DataFrame:
     """Calcula ratios mensuales, ventanas móviles 3/6/12 observaciones y targets t+1."""
     if "DATE_PARSED" not in behavioural_df.columns:
@@ -486,6 +688,7 @@ def write_gold_outputs(
     quality_report: dict[str, Any],
     temporal_trends: dict[str, Any],
     config: dict[str, Any],
+    model_features: DataFrame | None = None,
 ) -> dict[str, str]:
     """Valida y persiste las tablas Gold en Parquet y los reportes JSON en serving."""
     gold_dir = Path(config["paths"]["gold_dir"])
@@ -505,8 +708,12 @@ def write_gold_outputs(
         "data_quality_report": str(serving_dir / "data_quality_report.json"),
         "temporal_trends": str(serving_dir / "temporal_trends.json"),
     }
+    if model_features is not None:
+        paths["gold_model_features"] = str(gold_dir / "gold_model_features.parquet")
     client_df.write.mode("overwrite").parquet(paths["gold_client"])
     behavioural_df.write.mode("overwrite").parquet(paths["gold_behavioural_windows"])
+    if model_features is not None:
+        model_features.write.mode("overwrite").parquet(paths["gold_model_features"])
     write_json(paths["data_quality_report"], quality_report)
     write_json(paths["temporal_trends"], temporal_trends)
     return paths
@@ -524,6 +731,7 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
     behavioural_df = None
     gold_client = None
     gold_behavioural = None
+    gold_model_features = None
     try:
         client_df = read_csv_with_schema(spark, config["paths"]["client_csv"], CLIENT_SCHEMA).cache()
         behavioural_raw = read_csv_with_schema(spark, config["paths"]["behavioural_csv"], BEHAVIOURAL_SCHEMA)
@@ -541,10 +749,23 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         }
 
         gold_behavioural = build_behavioural_windows(behavioural_df).cache()
+        gold_model_features = build_model_features(gold_client, behavioural_df).cache()
+        quality_report["onnx_model_compatibility"] = {
+            "static_feature_count": len(MODEL_STATIC_FEATURES),
+            "card_feature_count": len(MODEL_CARD_FEATURES),
+            "input_artifact": "gold_model_features.parquet",
+            "temporal_snapshot": "penultimate observation when a client has multiple months; otherwise its only observation",
+            "training_notebook_credit_grant_ratio": "constant 1.0 because the notebook requests two column names absent from CLIENTS.csv",
+            "training_notebook_combined_scoring": "missing REACTIVE_SCORING is imputed to 0 before weighting; kept separate from the null-safe Gold feature",
+            "leakage_excluded": "BEHAVIORAL_SCORING",
+        }
         temporal_trends = build_temporal_trends(
             gold_behavioural, client_df=gold_client, id_col=id_col, target_col=target_col
         )
-        output_paths = write_gold_outputs(gold_client, gold_behavioural, quality_report, temporal_trends, config)
+        output_paths = write_gold_outputs(
+            gold_client, gold_behavioural, quality_report, temporal_trends, config,
+            model_features=gold_model_features,
+        )
 
         cohort_counts = {
             row["has_card"]: row["count"]
@@ -564,7 +785,7 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> None:
         )
         LOGGER.info("Capa 1 completada. Artefactos: %s", output_paths)
     finally:
-        for df in (gold_behavioural, gold_client, behavioural_df, client_df):
+        for df in (gold_model_features, gold_behavioural, gold_client, behavioural_df, client_df):
             if df is not None:
                 df.unpersist()
         spark.stop()

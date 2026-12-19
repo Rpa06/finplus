@@ -211,6 +211,105 @@ def test_build_temporal_trends_global_and_by_target(etl, spark):
     assert by_target[("2024-02", 1)]["utilization_mean"] == pytest.approx(0.8)
 
 
+def test_build_model_features_matches_onnx_contract_and_training_snapshot(etl, spark):
+    categorical_features = {
+        f"{source}_{category}"
+        for source, categories in etl.MODEL_CATEGORICAL_FEATURES.items()
+        for category in categories
+    }
+    engineered = {
+        "dti_ratio", "product_to_income", "denial_rate", "approval_rate",
+        "credit_grant_ratio", "combined_scoring",
+    }
+    base_columns = [
+        name for name in etl.MODEL_STATIC_FEATURES
+        if name not in categorical_features and name not in engineered
+    ]
+    first_client = {name: 0.0 for name in base_columns}
+    first_client.update(
+        {
+            "CLIENT_ID": "c1",
+            "NON_COMPLIANT_CONTRACT": 0,
+            "has_card": True,
+            "TOTAL_INCOME": 1000.0,
+            "AMOUNT_PRODUCT": 400.0,
+            "INSTALLMENT": 100.0,
+            "NUM_PREVIOUS_LOAN_APP": 4.0,
+            "NUM_STATUS_DENIED": 2.0,
+            "NUM_STATUS_AUTHORIZED": 2.0,
+            "PROACTIVE_SCORING": 0.8,
+            "REACTIVE_SCORING": None,
+            "NAME_PRODUCT_TYPE": "PRODUCT 1",
+            "OCCUPATION": "Payroll",
+            "MARITAL_STATUS": "Single",
+            "EDUCATION": "Secondary",
+            "HOME_SITUATION": "House",
+            "audit_only_BEHAVIORAL_SCORING": 0.99,
+        }
+    )
+    second_client = dict(first_client)
+    second_client.update(
+        {
+            "CLIENT_ID": "c2",
+            "NON_COMPLIANT_CONTRACT": 1,
+            "has_card": False,
+            "NAME_PRODUCT_TYPE": "PRODUCT 2",
+            "OCCUPATION": "Students",
+            "MARITAL_STATUS": "Married",
+            "REACTIVE_SCORING": 0.5,
+            "EDUCATION": "Primary School",
+            "HOME_SITUATION": "Rented apartment",
+        }
+    )
+    client_df = spark.createDataFrame([first_client, second_client])
+    behavioural_df = spark.createDataFrame(
+        [
+            ("c1", "2024-01-31", 100.0, 1000.0, 20.0, 100.0, 50.0, 1.0),
+            ("c1", "2024-02-29", 200.0, 1000.0, 30.0, 100.0, 100.0, 2.0),
+            ("c1", "2024-03-31", 600.0, 1000.0, 40.0, 100.0, 300.0, 3.0),
+        ],
+        [
+            "CLIENT_ID", "DATE", "CREDICT_CARD_BALANCE", "CREDIT_CARD_LIMIT",
+            "CREDIT_CARD_DRAWINGS_ATM", "CREDIT_CARD_DRAWINGS", "CREDIT_CARD_PAYMENT",
+            "NUMBER_INSTALMENTS",
+        ],
+    )
+
+    result = etl.build_model_features(client_df, behavioural_df)
+    assert len(etl.MODEL_STATIC_FEATURES) == 64
+    assert len(etl.MODEL_CARD_FEATURES) == 8
+    assert result.columns[2:66] == list(etl.MODEL_STATIC_FEATURES)
+    assert result.columns[66:74] == list(etl.MODEL_CARD_FEATURES)
+    assert "BEHAVIORAL_SCORING" not in result.columns
+    assert "audit_only_BEHAVIORAL_SCORING" not in result.columns
+
+    rows = {row["CLIENT_ID"]: row.asDict() for row in result.collect()}
+    c1 = rows["c1"]
+    assert c1["dti_ratio"] == pytest.approx(1.2)
+    assert c1["product_to_income"] == pytest.approx(0.4)
+    assert c1["denial_rate"] == pytest.approx(0.5)
+    assert c1["approval_rate"] == pytest.approx(0.5)
+    assert c1["credit_grant_ratio"] == pytest.approx(1.0)
+    assert c1["combined_scoring"] == pytest.approx(0.48)
+    assert c1["NAME_PRODUCT_TYPE_PRODUCT 1"] == pytest.approx(1.0)
+    assert c1["OCCUPATION_Payroll"] == pytest.approx(1.0)
+    assert c1["utilization"] == pytest.approx(0.2)
+    assert c1["util_mean_3m"] == pytest.approx(0.15)
+    assert c1["util_max_6m"] == pytest.approx(0.2)
+    assert c1["atm_ratio"] == pytest.approx(0.3)
+    assert c1["atm_ratio_mean_3m"] == pytest.approx(0.25)
+    assert c1["payment_coverage"] == pytest.approx(0.5)
+    assert c1["pay_cov_mean_3m"] == pytest.approx(0.5)
+    assert c1["instalments_mean_6m"] == pytest.approx(1.5)
+    assert c1["target_util_next"] == pytest.approx(0.6)
+    assert c1["target_pay_cov_next"] == pytest.approx(0.5)
+    assert c1["has_card"] == pytest.approx(1.0)
+
+    assert rows["c2"]["has_card"] == pytest.approx(0.0)
+    assert rows["c2"]["utilization"] is None
+    assert rows["c2"]["target_util_next"] is None
+
+
 def test_validate_and_write_gold_outputs(etl, spark, tmp_path):
     valid = spark.createDataFrame([("c1", True, 0.8)], ["CLIENT_ID", "has_card", "audit_only_BEHAVIORAL_SCORING"])
     behav = spark.createDataFrame([("c1", "k1", "2024-01-31", 0.1)], ["CLIENT_ID", "CONTRACT_ID", "DATE", "utilization"])
