@@ -5,11 +5,14 @@ services:
     volumes:
       - ./data/raw:/workspace/data/raw:ro
       - ./artifacts:/workspace/artifacts
-    command: ["sh", "-c", "python jobs/01_spark_etl.py && python jobs/02_ml_pipeline.py"]
+    command: ["python", "jobs/run_pipeline.py"]
 
   web:
     image: finplus-frl-engine
     build: .
+    depends_on:
+      pipeline:
+        condition: service_completed_successfully
     ports:
       - "8000:8000"
     volumes:
