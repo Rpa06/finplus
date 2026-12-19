@@ -1,0 +1,18 @@
+services:
+  pipeline:
+    image: finplus-frl-engine
+    build: .
+    volumes:
+      - ./data/raw:/workspace/data/raw:ro
+      - ./artifacts:/workspace/artifacts
+    command: ["sh", "-c", "python jobs/01_spark_etl.py && python jobs/02_ml_pipeline.py"]
+
+  web:
+    image: finplus-frl-engine
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./artifacts/serving:/workspace/artifacts/serving:ro
+      - ./app:/workspace/app:ro
+    command: ["python", "app/server.py"]
