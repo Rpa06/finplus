@@ -1,0 +1,729 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FinPlus | FRL-Engine</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --navy: #07182e;
+      --navy-2: #102a4d;
+      --blue: #1f6feb;
+      --cyan: #35b8aa;
+      --orange: #f59e0b;
+      --red: #dc5b5b;
+      --ink: #182230;
+      --muted: #68768a;
+      --line: #dde5ef;
+      --surface: #ffffff;
+      --canvas: #f3f6fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: Inter, "Segoe UI", Arial, sans-serif;
+    }
+    .shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+    .sidebar {
+      position: sticky; top: 0; height: 100vh;
+      background: var(--navy); color: #fff; padding: 22px 18px;
+      display: flex; flex-direction: column;
+    }
+    .brand { display:flex; align-items:center; gap:11px; margin-bottom:32px; }
+    .brand-mark {
+      width:38px; height:38px; border-radius:10px;
+      display:grid; place-items:center; background:linear-gradient(135deg,#35b8aa,#1f6feb);
+      font-weight:800;
+    }
+    .brand strong { display:block; letter-spacing:.04em; }
+    .brand span { display:block; color:#9fb0c8; font-size:11px; margin-top:2px; }
+    .nav-label { color:#7f92aa; font-size:10px; letter-spacing:.14em; margin:0 8px 8px; }
+    .nav-item {
+      display:flex; align-items:center; gap:10px; border-radius:8px;
+      padding:11px 10px; color:#b9c6d6; font-size:13px; margin-bottom:4px;
+      text-decoration:none; cursor:pointer;
+    }
+    .nav-item.active { background:#173858; color:#fff; border-left:3px solid var(--cyan); }
+    .nav-dot { width:7px; height:7px; border-radius:50%; background:currentColor; opacity:.8; }
+    .sidebar-foot { margin-top:auto; padding:12px 8px 4px; border-top:1px solid #203a59; }
+    .live-status { display:flex; align-items:center; gap:8px; font-size:11px; color:#bed0e4; }
+    .live-status i { width:7px; height:7px; border-radius:50%; background:#53d7a7; box-shadow:0 0 0 4px rgba(83,215,167,.12); }
+    main { min-width:0; }
+    header {
+      height:68px; background:#fff; border-bottom:1px solid var(--line);
+      display:flex; align-items:center; justify-content:space-between; padding:0 24px;
+      position:sticky; top:0; z-index:20;
+    }
+    .header-title h1 { font-size:18px; margin:0 0 3px; }
+    .header-title p { margin:0; color:var(--muted); font-size:11px; }
+    .header-actions { display:flex; gap:8px; align-items:center; }
+    .badge { border:1px solid #dce5ef; border-radius:999px; padding:7px 10px; font-size:11px; color:#526174; background:#fafdff; }
+    .content { padding:18px 24px 28px; }
+    .filters {
+      display:grid; grid-template-columns:repeat(4,minmax(130px,1fr)) auto;
+      gap:10px; align-items:end; margin-bottom:16px;
+    }
+    .field label { display:block; color:var(--muted); font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; margin:0 0 6px; }
+    select, input[type="number"], input[type="range"] {
+      width:100%; border:1px solid var(--line); border-radius:8px; background:#fff;
+      color:var(--ink); font:inherit;
+    }
+    select, input[type="number"] { height:38px; padding:0 10px; }
+    select:disabled { background:#edf1f5; color:#8793a3; cursor:not-allowed; }
+    button {
+      height:38px; border:0; border-radius:8px; padding:0 14px;
+      background:var(--navy-2); color:#fff; font-weight:700; cursor:pointer;
+    }
+    button.secondary { background:#edf3f8; color:#36516e; }
+    .kpis { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
+    .kpi {
+      background:var(--surface); border:1px solid var(--line); border-radius:10px;
+      padding:14px 14px 12px; min-height:94px; position:relative; overflow:hidden;
+    }
+    .kpi::after { content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--accent,var(--blue)); }
+    .kpi-head { display:flex; justify-content:space-between; gap:6px; color:var(--muted); font-size:10px; font-weight:800; text-transform:uppercase; letter-spacing:.02em; }
+    .kpi-value { margin-top:9px; font-size:23px; line-height:1; font-weight:800; letter-spacing:-.03em; }
+    .kpi-note { margin-top:7px; color:var(--muted); font-size:10px; }
+    .grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:12px; }
+    .card {
+      background:var(--surface); border:1px solid var(--line); border-radius:10px;
+      padding:14px; min-width:0;
+    }
+    .card.span4 { grid-column:span 4; }
+    .card.span5 { grid-column:span 5; }
+    .card.span7 { grid-column:span 7; }
+    .card.span8 { grid-column:span 8; }
+    .card.span12 { grid-column:span 12; }
+    .card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:8px; }
+    .card h2 { margin:0; font-size:13px; }
+    .card-subtitle { color:var(--muted); font-size:10px; margin-top:3px; }
+    .chart-box { position:relative; height:235px; }
+    .chart-box.tall { height:285px; }
+    .card[id] { scroll-margin-top:82px; }
+    .empty {
+      display:none; position:absolute; inset:42px 12px 12px; place-items:center;
+      border:1px dashed #ced8e5; border-radius:8px; color:var(--muted); font-size:12px; text-align:center;
+    }
+    .empty.visible { display:grid; }
+    table { width:100%; border-collapse:collapse; font-size:11px; }
+    th { text-align:left; color:var(--muted); border-bottom:1px solid var(--line); padding:8px 7px; font-size:9px; text-transform:uppercase; }
+    td { border-bottom:1px solid #edf1f6; padding:9px 7px; }
+    tr:last-child td { border-bottom:0; }
+    .risk-pill { border-radius:999px; padding:4px 7px; font-size:9px; font-weight:800; }
+    .risk-high { background:#fdeaea; color:#b83c3c; }
+    .risk-mid { background:#fff3d6; color:#9a6500; }
+    .risk-low { background:#e8f7f3; color:#287c69; }
+    .sim-layout { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .range-row { margin-bottom:11px; }
+    .range-row label { display:flex; justify-content:space-between; color:var(--muted); font-size:10px; margin-bottom:5px; }
+    input[type="range"] { height:5px; accent-color:var(--blue); }
+    .sim-result { background:#f7fafc; border:1px solid #e4eaf2; border-radius:8px; padding:12px; }
+    .sim-result-main { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .sim-metric { border-right:1px solid var(--line); }
+    .sim-metric:last-child { border-right:0; padding-left:10px; }
+    .sim-metric span { display:block; color:var(--muted); font-size:9px; text-transform:uppercase; }
+    .sim-metric strong { display:block; font-size:20px; margin-top:5px; }
+    .sim-disclaimer { margin:10px 0 0; color:var(--muted); font-size:9px; line-height:1.4; }
+    .toast {
+      position:fixed; right:20px; bottom:20px; z-index:50; max-width:320px;
+      background:#102a4d; color:#fff; border-radius:8px; padding:10px 12px; font-size:11px;
+      opacity:0; transform:translateY(8px); pointer-events:none; transition:.2s;
+    }
+    .mobile-menu { display:none; }
+    .toast.visible { opacity:1; transform:translateY(0); }
+    @media (max-width:1180px) {
+      .kpis { grid-template-columns:repeat(3,minmax(0,1fr)); }
+      .card.span4,.card.span5,.card.span7,.card.span8 { grid-column:span 6; }
+    }
+    @media (max-width:820px) {
+      .shell { grid-template-columns:1fr; }
+      .sidebar { display:none; position:fixed; z-index:30; inset:0 auto 0 0; width:232px; height:100dvh; }
+      .sidebar.open { display:flex; }
+      .filters { grid-template-columns:1fr 1fr; }
+      .kpis { grid-template-columns:1fr 1fr; }
+      .card.span4,.card.span5,.card.span7,.card.span8,.card.span12 { grid-column:span 12; }
+      .content { padding:14px; }
+      header { padding:0 14px; }
+      .sim-layout { grid-template-columns:1fr; }
+      .mobile-menu { display:inline-grid; place-items:center; width:36px; height:36px; padding:0; margin-right:8px; }
+      .header-title { margin-right:auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">FP</div>
+        <div><strong>FINPLUS</strong><span>FRL-ENGINE</span></div>
+      </div>
+      <div class="nav-label">INTELIGENCIA</div>
+      <a class="nav-item active" href="#overview"><i class="nav-dot"></i> Cuadro ejecutivo</a>
+      <a class="nav-item" href="#clients"><i class="nav-dot"></i> Clientes y exposición</a>
+      <a class="nav-item" href="#segments"><i class="nav-dot"></i> Segmentos de cartera</a>
+      <a class="nav-item" href="#simulator"><i class="nav-dot"></i> Simulador what-if</a>
+      <div class="sidebar-foot">
+        <div class="live-status"><i></i><span id="apiStatus">Conectando API</span></div>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <button id="mobileMenu" class="mobile-menu secondary" aria-label="Abrir navegación" aria-expanded="false">☰</button>
+        <div class="header-title">
+          <h1 id="overview">Riesgo & Liquidez</h1>
+          <p>Cuadro de mando ejecutivo · cartera contractual</p>
+        </div>
+        <div class="header-actions">
+          <span class="badge" id="datasetBadge">Validando artefactos</span>
+          <span class="badge" id="clock">--:--</span>
+        </div>
+      </header>
+      <div class="content">
+        <section class="filters" aria-label="Filtros globales">
+          <div class="field"><label for="productFilter">Producto</label><select id="productFilter"><option value="">Todos</option></select></div>
+          <div class="field"><label for="occupationFilter">Ocupación</label><select id="occupationFilter"><option value="">Todas</option></select></div>
+          <div class="field"><label for="digitalFilter">Cliente digital</label><select id="digitalFilter"><option value="">Todos</option><option value="1">Sí</option><option value="0">No</option></select></div>
+          <div class="field"><label for="cohortFilter">Cohorte tarjeta</label><select id="cohortFilter"><option value="">Todas</option><option value="with_card">Con tarjeta</option><option value="without_card">Sin tarjeta</option></select></div>
+          <button id="resetFilters" class="secondary">Restablecer</button>
+        </section>
+
+        <section class="kpis">
+          <article class="kpi" style="--accent:#1f6feb"><div class="kpi-head"><span>Mora observada / predicha</span></div><div class="kpi-value" id="kpiMora">--</div><div class="kpi-note" id="kpiMoraNote">Cargando</div></article>
+          <article class="kpi" style="--accent:#dc5b5b"><div class="kpi-head"><span id="kpiElTitle">Cartera contractual</span></div><div class="kpi-value" id="kpiEl">--</div><div class="kpi-note" id="kpiElNote">Importe agregado</div></article>
+          <article class="kpi" style="--accent:#f59e0b"><div class="kpi-head"><span id="kpiStressTitle">Clientes digitales</span></div><div class="kpi-value" id="kpiStress">--</div><div class="kpi-note" id="kpiStressNote">Porcentaje sobre los clientes filtrados</div></article>
+          <article class="kpi" style="--accent:#35b8aa"><div class="kpi-head"><span id="kpiConfidenceTitle">Importe medio</span></div><div class="kpi-value" id="kpiConfidence">--</div><div class="kpi-note" id="kpiConfidenceNote">Importe por contrato</div></article>
+          <article class="kpi" style="--accent:#7c66d8"><div class="kpi-head"><span id="kpiSavingsTitle">Contratos observados</span></div><div class="kpi-value" id="kpiSavings">--</div><div class="kpi-note" id="kpiSavingsNote">Registros disponibles</div></article>
+        </section>
+
+        <section class="grid">
+          <article class="card span5" id="clients">
+            <div class="card-head"><div><h2>Matriz prescriptiva</h2><div class="card-subtitle">Riesgo calibrado vs. exposición económica</div></div></div>
+            <div class="chart-box"><canvas id="scatterChart"></canvas>            <div class="empty" id="scatterEmpty">Cargando cartera observada...</div></div>
+          </article>
+          <article class="card span7">
+            <div class="card-head"><div><h2>Evolución temporal 6 meses</h2><div class="card-subtitle">Utilización y retiradas ATM</div></div></div>
+            <div class="chart-box"><canvas id="temporalChart"></canvas></div>
+          </article>
+          <article class="card span4" id="segments">
+            <div class="card-head"><div><h2 id="segmentsTitle">Radiografía de arquetipos GMM</h2><div class="card-subtitle" id="segmentsSubtitle">Volumen y mora observada</div></div></div>
+            <div class="chart-box"><canvas id="archetypeChart"></canvas><div class="empty" id="archetypeEmpty">Preparando datos...</div></div>
+          </article>
+          <article class="card span4">
+            <div class="card-head"><div><h2 id="modelTitle">Mora observada por producto</h2><div class="card-subtitle" id="modelSubtitle">Contratos y resultado histórico</div></div></div>
+            <div class="chart-box"><canvas id="modelChart"></canvas><div class="empty" id="modelEmpty">Las métricas aparecerán cuando se genere el bundle de scoring.</div></div>
+          </article>
+          <article class="card span4">
+            <div class="card-head"><div><h2 id="conformalTitle">Mora observada por canal digital</h2><div class="card-subtitle" id="conformalSubtitle">Resultado real por cohorte</div></div></div>
+            <div class="chart-box"><canvas id="conformalChart"></canvas><div class="empty" id="conformalEmpty">Disponible al completar el entrenamiento del modelo.</div></div>
+          </article>
+          <article class="card span7" id="simulator">
+            <div class="card-head"><div><h2>Simulador en vivo</h2><div class="card-subtitle">What-if sobre probabilidad calibrada</div></div></div>
+            <div class="sim-layout">
+              <div>
+                <div class="field" style="margin-bottom:10px"><label for="clientSelect">Cliente base</label><select id="clientSelect"><option value="">Sin selección</option></select></div>
+                <div class="range-row"><label><span>Utilización</span><b id="utilValue">+0 pp</b></label><input id="utilSlider" type="range" min="-30" max="30" value="0"></div>
+                <div class="range-row"><label><span>Ratio ATM</span><b id="atmValue">+0 pp</b></label><input id="atmSlider" type="range" min="-30" max="30" value="0"></div>
+                <div class="range-row"><label><span>Cobertura de pago</span><b id="payValue">+0 pp</b></label><input id="paySlider" type="range" min="-30" max="30" value="0"></div>
+                <button id="simulateBtn" style="width:100%">Ejecutar simulación</button>
+              </div>
+              <div class="sim-result">
+                <div class="sim-result-main">
+                  <div class="sim-metric"><span>Probabilidad base</span><strong id="baseProbability">--</strong></div>
+                  <div class="sim-metric"><span>Nueva probabilidad</span><strong id="newProbability">--</strong></div>
+                </div>
+                <div style="margin-top:12px"><span style="color:var(--muted);font-size:9px;text-transform:uppercase">Exposición simulada</span><strong id="simExposure" style="display:block;font-size:18px;margin-top5px">--</strong></div>
+                <p class="sim-disclaimer" id="simDisclaimer">La simulación usa factores aproximados y no sustituye el modelo fuera de muestra ni una decisión humana.</p>
+              </div>
+            </div>
+          </article>
+          <article class="card span5" id="riskTableCard">
+            <div class="card-head"><div><h2>Top riesgo por exposición</h2><div class="card-subtitle">Prioridad económica esperada</div></div></div>
+            <div style="max-height:285px;overflow:auto">
+              <table>
+                <thead><tr><th>Cliente</th><th id="riskRateHeader">P(mora)</th><th id="riskAmountHeader">EL</th><th>Acción</th></tr></thead>
+                <tbody id="riskTable"><tr><td colspan="4">Cargando...</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const euro = new Intl.NumberFormat("es-ES", { style:"currency", currency:"EUR", maximumFractionDigits:0 });
+    const pct = value => value === null || value === undefined || !Number.isFinite(Number(value))
+      ? "N/D"
+      : `${(Number(value) * 100).toFixed(1)}%`;
+    const charts = {};
+    let lastClients = [];
+    let lastSummary = null;
+
+    function updateClock() {
+      document.getElementById("clock").textContent = new Date().toLocaleTimeString("es-ES", {hour:"2-digit",minute:"2-digit"});
+    }
+    setInterval(updateClock, 30000);
+    updateClock();
+
+    function filterQuery(limit) {
+      const params = new URLSearchParams();
+      const product = document.getElementById("productFilter").value;
+      const occupation = document.getElementById("occupationFilter").value;
+      const digital = document.getElementById("digitalFilter").value;
+      const cohort = document.getElementById("cohortFilter").value;
+      if (product) params.set("product", product);
+      if (occupation) params.set("occupation", occupation);
+      if (digital) params.set("digital", digital);
+      if (cohort) params.set("cohort", cohort);
+      if (limit) params.set("limit", String(limit));
+      return params.toString();
+    }
+
+    async function getJSON(path) {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    }
+
+    function destroyChart(id) {
+      if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+    }
+
+    function chartConfig(type, data, options) {
+      return { type, data, options: {
+        responsive:true, maintainAspectRatio:false,
+        animation:{duration:450},
+        plugins:{legend:{labels:{boxWidth:8,boxHeight:8,font:{size:10}}}},
+        ...options
+      }};
+    }
+
+    function populateFilters(filters) {
+      const productSelect = document.getElementById("productFilter");
+      const occupationSelect = document.getElementById("occupationFilter");
+      const productValue = productSelect.value;
+      const occupationValue = occupationSelect.value;
+      const products = filters.products || [];
+      const occupations = filters.occupations || [];
+      productSelect.innerHTML = '<option value="">Todos</option>' + products.map(v => `<option value="${escapeHTML(v)}">${escapeHTML(v)}</option>`).join("");
+      occupationSelect.innerHTML = '<option value="">Todas</option>' + occupations.map(v => `<option value="${escapeHTML(v)}">${escapeHTML(v)}</option>`).join("");
+      productSelect.value = productValue;
+      occupationSelect.value = occupationValue;
+      const cohortSelect = document.getElementById("cohortFilter");
+      cohortSelect.disabled = !filters.card_cohort_available;
+      if (cohortSelect.disabled) cohortSelect.value = "";
+    }
+
+    function escapeHTML(value) {
+      return String(value).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+    }
+
+    function toast(message) {
+      const el = document.getElementById("toast");
+      el.textContent = message;
+      el.classList.add("visible");
+      setTimeout(() => el.classList.remove("visible"), 2200);
+    }
+
+    async function refresh() {
+      const qs = filterQuery();
+      try {
+        const [summary, chartsPayload, clientsPayload, filters] = await Promise.all([
+          getJSON("/api/summary?" + qs),
+          getJSON("/api/charts?" + qs),
+          getJSON("/api/clients?" + qs + (qs ? "&" : "") + "limit=500"),
+          getJSON("/api/filters")
+        ]);
+        lastSummary = summary;
+        lastClients = clientsPayload.clients || [];
+        populateFilters(filters);
+        renderKPIs(summary);
+        renderCharts(chartsPayload, lastClients);
+        renderTable(lastClients);
+        renderClientSelect(lastClients);
+        document.getElementById("apiStatus").textContent = "API conectada";
+        document.getElementById("datasetBadge").textContent = summary.scoring_available
+          ? `${summary.total_clientes.toLocaleString("es-ES")} clientes puntuados`
+          : summary.datos_observados_disponibles
+            ? `${summary.total_clientes.toLocaleString("es-ES")} clientes observados · sin score`
+            : "Sin datos disponibles";
+        document.getElementById("simulateBtn").disabled = !summary.scoring_available;
+        document.getElementById("simulateBtn").title = summary.scoring_available
+          ? ""
+          : "La simulación requiere el bundle de scoring.";
+        ["utilSlider","atmSlider","paySlider"].forEach(id => {
+          document.getElementById(id).disabled = !summary.scoring_available;
+        });
+        document.getElementById("simDisclaimer").textContent = summary.scoring_available
+          ? "Simulación orientativa; no sustituye la validación del modelo ni el criterio humano."
+          : "Simulación desactivada: necesita los artefactos de probabilidad del modelo. Los datos observados no se usan como predicción.";
+      } catch (error) {
+        document.getElementById("apiStatus").textContent = "API no disponible";
+        document.getElementById("datasetBadge").textContent = "Sin conexión";
+        toast("No se pudo actualizar el cuadro de mando");
+        console.error(error);
+      }
+    }
+
+    function renderKPIs(s) {
+      const scoreTitles = {
+        el:"Exposición en riesgo",
+        stress:"Estrés liquidez tarjetas",
+        confidence:"Alta confianza",
+        savings:"Ahorro potencial"
+      };
+      document.getElementById("kpiElTitle").textContent = s.scoring_available ? scoreTitles.el : "Cartera contractual";
+      document.getElementById("kpiStressTitle").textContent = s.scoring_available ? scoreTitles.stress : "Clientes digitales";
+      document.getElementById("kpiConfidenceTitle").textContent = s.scoring_available ? scoreTitles.confidence : "Importe medio";
+      document.getElementById("kpiSavingsTitle").textContent = s.scoring_available ? scoreTitles.savings : "Contratos observados";
+      document.getElementById("kpiMora").textContent = `${pct(s.morosidad_observada)} / ${pct(s.morosidad_predicha)}`;
+      document.getElementById("kpiMoraNote").textContent = s.scoring_available ? "Observada / predicha" : "Mora observada / predicción no disponible";
+      const exposureValue = s.scoring_available ? s.exposicion_riesgo : s.importe_cartera;
+      document.getElementById("kpiEl").textContent = exposureValue == null ? "N/D" : euro.format(exposureValue);
+      document.getElementById("kpiElNote").textContent = s.scoring_available ? "Pérdida esperada" : "Suma de importes contractuales";
+      document.getElementById("kpiStress").textContent = s.scoring_available
+        ? pct(s.estres_liquidez_tarjetas)
+        : pct(s.tasa_cliente_digital);
+      document.getElementById("kpiStressNote").textContent = s.scoring_available
+        ? "Utilización >70% y ATM >25%"
+        : "Clientes marcados como digitales";
+      document.getElementById("kpiConfidence").textContent = s.scoring_available
+        ? pct(s.cobertura_alta_confianza)
+        : s.importe_medio == null ? "N/D" : euro.format(s.importe_medio);
+      document.getElementById("kpiConfidenceNote").textContent = s.scoring_available
+        ? "Intervalo conformal <16 pp"
+        : "Importe contractual medio";
+      document.getElementById("kpiSavings").textContent = s.scoring_available
+        ? euro.format(s.ahorro_potencial || 0)
+        : (s.total_clientes || 0).toLocaleString("es-ES");
+      document.getElementById("kpiSavingsNote").textContent = s.scoring_available
+        ? "Intervención temprana"
+        : "Contratos con los filtros actuales";
+    }
+
+    function renderCharts(payload, clients) {
+      if (typeof Chart === "undefined") {
+        ["scatterEmpty","archetypeEmpty","modelEmpty","conformalEmpty"].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) { el.textContent = "No se pudo cargar Chart.js. Comprueba la conexión y recarga."; el.classList.add("visible"); }
+        });
+        return;
+      }
+      renderScatter(clients);
+      renderTemporal(payload.temporal);
+      renderArchetypes(payload.arquetipos, payload.observado_por_ocupacion || []);
+      renderModels(payload.modelos, payload.observado_por_producto || []);
+      renderConformal(payload.conformidad, payload.observado_por_digital || []);
+    }
+
+    function renderScatter(clients) {
+      destroyChart("scatter");
+      const empty = document.getElementById("scatterEmpty");
+      const canvas = document.getElementById("scatterChart");
+      canvas.hidden = !clients.length;
+      empty.classList.toggle("visible", !clients.length);
+      if (!clients.length) { empty.textContent = "No hay clientes para los filtros seleccionados."; return; }
+      const scored = Boolean(lastSummary && lastSummary.scoring_available);
+      const colors = ["#1f6feb","#35b8aa","#f59e0b","#dc5b5b","#7c66d8","#64748b"];
+      const groups = scored
+        ? [...new Set(clients.map(r => r.archetype || "Sin arquetipo"))].map(name => ({
+            label:name, rows:clients.filter(r => (r.archetype || "Sin arquetipo") === name)
+          }))
+        : [
+            {label:"Contrato cumplido",rows:clients.filter(r => Number(r.target) === 0)},
+            {label:"Incumplimiento observado",rows:clients.filter(r => Number(r.target) === 1)}
+          ];
+      const datasets = groups.map((group,i) => ({
+        label:group.label,
+        data: group.rows.slice(0,800).map(r => ({
+          x: scored ? Number(r.p || 0) : Number(r.target || 0),
+          y:Number(r.amount || 0),
+          id:r.id,
+          action:r.action
+        })),
+        backgroundColor:colors[i % colors.length],
+        borderColor:colors[i % colors.length],
+        pointRadius:scored ? 3 : 4,
+        pointHoverRadius:5
+      }));
+      charts.scatter = new Chart(document.getElementById("scatterChart"), chartConfig("scatter", {datasets}, {
+        scales:{
+          x:scored
+            ? {min:0,max:1,title:{display:true,text:"Probabilidad calibrada",font:{size:9}},ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}}
+            : {min:-.2,max:1.2,title:{display:true,text:"Estado contractual observado",font:{size:9}},ticks:{stepSize:1,callback:v=>v===0?"Cumplido":v===1?"Incumplimiento":"",font:{size:9}}},
+          y:{title:{display:true,text:"Importe del contrato (€)",font:{size:9}},ticks:{callback:v=>v>=1000?`${Math.round(v/1000)}k€`:v,font:{size:9}}}
+        },
+        plugins:{tooltip:{callbacks:{
+          label:ctx => ` ${ctx.raw.id} · ${scored ? `P=${pct(ctx.raw.x)}` : (ctx.raw.x === 1 ? "Incumplimiento observado" : "Contrato cumplido")} · ${euro.format(ctx.raw.y)}`
+        }},legend:{position:"bottom"}}
+      }));
+      document.querySelector("#clients h2").textContent = scored ? "Matriz prescriptiva" : "Cartera observada (sin score)";
+      document.querySelector("#clients .card-subtitle").textContent = scored
+        ? "Riesgo calibrado vs. exposición económica"
+        : "Importe contractual y estado real; no representa una predicción";
+    }
+
+    function renderTemporal(payload) {
+      destroyChart("temporal");
+      const monthly = ((payload && payload.monthly) || []).slice(-6);
+      const canvas = document.getElementById("temporalChart");
+      canvas.hidden = !monthly.length;
+      if (!monthly.length) return;
+      const labels = monthly.map(r => r.month);
+      charts.temporal = new Chart(document.getElementById("temporalChart"), chartConfig("line", {
+        labels,
+        datasets:[
+          {label:"Utilización",data:monthly.map(r=>r.utilization_mean),borderColor:"#1f6feb",backgroundColor:"rgba(31,111,235,.08)",tension:.3,fill:true,yAxisID:"y"},
+          {label:"Ratio ATM",data:monthly.map(r=>r.atm_ratio_mean),borderColor:"#f59e0b",backgroundColor:"rgba(245,158,11,.05)",tension:.3,fill:false,yAxisID:"y"}
+        ]
+      }, {
+        scales:{
+          y:{beginAtZero:true,min:0,max:1,ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+          x:{ticks:{font:{size:9}}}
+        },
+        plugins:{legend:{position:"bottom"}}
+      }));
+    }
+
+    function renderArchetypes(payload, observedSegments) {
+      destroyChart("archetype");
+      const scored = Boolean(lastSummary && lastSummary.scoring_available);
+      const rows = scored ? ((payload && payload.archetypes) || []) : observedSegments;
+      const canvas = document.getElementById("archetypeChart");
+      const empty = document.getElementById("archetypeEmpty");
+      canvas.hidden = !rows.length;
+      empty.classList.toggle("visible", !rows.length);
+      if (!rows.length) { empty.textContent = "No hay segmentos disponibles."; return; }
+      document.getElementById("segmentsTitle").textContent = scored ? "Radiografía de arquetipos GMM" : "Cartera por ocupación";
+      document.getElementById("segmentsSubtitle").textContent = scored
+        ? "Volumen y mora observada por arquetipo"
+        : "Contratos y mora real observada, sin score de riesgo";
+      charts.archetype = new Chart(document.getElementById("archetypeChart"), chartConfig("bar", {
+        labels: rows.map(r => scored ? r.archetype : r.label),
+        datasets:[
+          {label:"Clientes",data:rows.map(r=>r.count),backgroundColor:"#1f6feb",yAxisID:"y"},
+          {label:"Mora",data:rows.map(r=>r.observed_default_rate),backgroundColor:"#dc5b5b",yAxisID:"y2"}
+        ]
+      }, {
+        scales:{
+          y:{beginAtZero:true,title:{display:false},ticks:{font:{size:9}}},
+          y2:{beginAtZero:true,max:1,position:"right",grid:{drawOnChartArea:false},ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+          x:{ticks:{font:{size:8},callback:function(v){const t=this.getLabelForValue(v);return t.length>18?t.slice(0,16)+"…":t}}}
+        },
+        plugins:{legend:{position:"bottom"}}
+      }));
+    }
+
+    function renderModels(payload, observedProducts) {
+      destroyChart("model");
+      const names = Object.keys(payload || {});
+      const canvas = document.getElementById("modelChart");
+      const empty = document.getElementById("modelEmpty");
+      const scored = names.length > 0;
+      const rows = observedProducts || [];
+      canvas.hidden = scored ? false : !rows.length;
+      empty.classList.toggle("visible", !scored && !rows.length);
+      if (!scored && !rows.length) return;
+      document.getElementById("modelTitle").textContent = scored ? "Auditoría de modelos y fugas" : "Mora observada por producto";
+      document.getElementById("modelSubtitle").textContent = scored
+        ? "PR-AUC y Brier Score"
+        : "Contratos y resultado histórico; no es una predicción";
+      const labels = scored
+        ? names.map(n => n.replace("spark_logistic_","Spark ").replace("finplus_risk_net_","MTL ").replace("lightgbm_","LightGBM ").replace("hybrid_","Híbrido "))
+        : rows.map(r => r.label);
+      charts.model = new Chart(document.getElementById("modelChart"), chartConfig("bar", {
+        labels,
+        datasets:scored
+          ? [
+              {label:"PR-AUC",data:names.map(n=>Number(payload[n]?.pr_auc||payload[n]?.average_precision||0)),backgroundColor:"#35b8aa"},
+              {label:"Brier",data:names.map(n=>Number(payload[n]?.brier||0)),backgroundColor:"#f59e0b"}
+            ]
+          : [
+              {label:"Contratos",data:rows.map(r=>r.count),backgroundColor:"#1f6feb",yAxisID:"y"},
+              {label:"Mora observada",data:rows.map(r=>r.observed_default_rate),backgroundColor:"#dc5b5b",yAxisID:"y2"}
+            ]
+      }, {
+        scales:scored
+          ? {y:{beginAtZero:true,max:1,ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},x:{ticks:{font:{size:8}}}}
+          : {
+              y:{beginAtZero:true,ticks:{font:{size:9}}},
+              y2:{beginAtZero:true,max:1,position:"right",grid:{drawOnChartArea:false},ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+              x:{ticks:{font:{size:9}}}
+            },
+        plugins:{legend:{position:"bottom"}}
+      }));
+    }
+
+    function renderConformal(payload, observedDigital) {
+      destroyChart("conformal");
+      const byCohort = (payload && payload.by_cohort) || {};
+      const entries = Object.entries(byCohort);
+      const scored = entries.length > 0;
+      const rows = observedDigital || [];
+      const canvas = document.getElementById("conformalChart");
+      const empty = document.getElementById("conformalEmpty");
+      canvas.hidden = scored ? false : !rows.length;
+      empty.classList.toggle("visible", !scored && !rows.length);
+      if (!scored && !rows.length) return;
+      document.getElementById("conformalTitle").textContent = scored ? "Incertidumbre por cohorte" : "Mora observada por canal digital";
+      document.getElementById("conformalSubtitle").textContent = scored
+        ? "Cobertura conformal y amplitud"
+        : "Resultado histórico real por cohorte";
+      charts.conformal = new Chart(document.getElementById("conformalChart"), chartConfig("bar", {
+        labels: scored ? entries.map(([name]) => name) : rows.map(r => r.label),
+        datasets:scored
+          ? [
+              {label:"Cobertura",data:entries.map(([,v])=>Number(v?.empirical_coverage||v?.coverage||0)),backgroundColor:"#35b8aa",yAxisID:"y"},
+              {label:"Amplitud",data:entries.map(([,v])=>Number(v?.mean_interval_width||v?.mean_width||0)),backgroundColor:"#7c66d8",yAxisID:"y2"}
+            ]
+          : [
+              {label:"Contratos",data:rows.map(r=>r.count),backgroundColor:"#1f6feb",yAxisID:"y"},
+              {label:"Mora observada",data:rows.map(r=>r.observed_default_rate),backgroundColor:"#dc5b5b",yAxisID:"y2"}
+            ]
+      }, {
+        scales:scored
+          ? {
+              y:{beginAtZero:true,max:1,ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+              y2:{beginAtZero:true,max:1,position:"right",grid:{drawOnChartArea:false},ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+              x:{ticks:{font:{size:9}}}
+            }
+          : {
+              y:{beginAtZero:true,ticks:{font:{size:9}}},
+              y2:{beginAtZero:true,max:1,position:"right",grid:{drawOnChartArea:false},ticks:{callback:v=>`${Math.round(v*100)}%`,font:{size:9}}},
+              x:{ticks:{font:{size:9}}}
+            },
+        plugins:{legend:{position:"bottom"}}
+      }));
+    }
+
+    function renderTable(clients) {
+      const rows = [...clients].sort((a,b)=>Number(b.el||0)-Number(a.el||0)).slice(0,12);
+      const tbody = document.getElementById("riskTable");
+      const scored = Boolean(lastSummary && lastSummary.scoring_available);
+      document.getElementById("riskRateHeader").textContent = scored ? "P(mora)" : "Resultado observado";
+      document.getElementById("riskAmountHeader").textContent = scored ? "Pérdida esp." : "Importe";
+      if (!rows.length) { tbody.innerHTML = '<tr><td colspan="4">No hay clientes para mostrar</td></tr>'; return; }
+      tbody.innerHTML = rows.map(r => {
+        const p = Number(r.p || 0);
+        const riskClass = scored ? (p >= .35 ? "risk-high" : p >= .18 ? "risk-mid" : "risk-low") : (Number(r.target) ? "risk-high" : "risk-low");
+        const result = scored ? pct(r.p) : (Number(r.target) ? "Incumplió" : "Cumplió");
+        return `<tr>
+          <td><strong>${escapeHTML(r.id)}</strong></td>
+          <td><span class="risk-pill ${riskClass}">${result}</span></td>
+          <td>${euro.format(scored ? (r.el || 0) : (r.amount || 0))}</td>
+          <td title="${escapeHTML(r.action || "")}">${scored ? escapeHTML(shortAction(r.action)) : "Sin score"}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    function shortAction(action) {
+      if (!action) return "Mantener";
+      const map = {
+        "Bloqueo Disposiciones ATM":"Bloqueo ATM",
+        "Consolidación Preventiva de Cuotas":"Consolidar cuotas",
+        "Contención Preventiva de Límite":"Contener límite",
+        "Seguimiento Preventivo":"Seguimiento",
+        "Ampliación Segura de Límite":"Ampliar límite",
+        "Mantener Condiciones":"Mantener",
+        "Revisión Manual (OOD / Alta Incertidumbre)":"Revisión manual"
+      };
+      return map[action] || action;
+    }
+
+    function renderClientSelect(clients) {
+      const select = document.getElementById("clientSelect");
+      const previous = select.value;
+      const scored = Boolean(lastSummary && lastSummary.scoring_available);
+      const rankingField = scored ? "el" : "amount";
+      select.innerHTML = '<option value="">Sin selección</option>' + [...clients].sort((a,b)=>Number(b[rankingField]||0)-Number(a[rankingField]||0)).slice(0,100).map(r =>
+        `<option value="${escapeHTML(r.id)}">${escapeHTML(r.id)} · ${scored ? pct(r.p) : "Sin score"} · ${euro.format(scored ? (r.el || 0) : (r.amount || 0))}</option>`
+      ).join("");
+      if ([...select.options].some(o => o.value === previous)) select.value = previous;
+    }
+
+    async function simulate() {
+      if (!lastSummary || !lastSummary.scoring_available) {
+        toast("Simulación desactivada: falta el bundle de scoring");
+        return;
+      }
+      const util = Number(document.getElementById("utilSlider").value) / 100;
+      const atm = Number(document.getElementById("atmSlider").value) / 100;
+      const pay = Number(document.getElementById("paySlider").value) / 100;
+      const clientId = document.getElementById("clientSelect").value;
+      const base = lastClients.find(r => String(r.id) === clientId);
+      try {
+        const response = await fetch("/api/simulate", {
+          method:"POST",
+          headers:{ "Content-Type":"application/json" },
+          body:JSON.stringify({
+            client_id: clientId || null,
+            base_probability: base ? base.p : 0.15,
+            amount: base ? base.amount : 10000,
+            utilization_delta: util,
+            atm_ratio_delta: atm,
+            payment_coverage_delta: pay
+          })
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result = await response.json();
+        document.getElementById("baseProbability").textContent = pct(result.base_probability);
+        document.getElementById("newProbability").textContent = pct(result.probability);
+        document.getElementById("simExposure").textContent = euro.format(result.expected_loss);
+        toast("Simulación actualizada");
+      } catch (error) {
+        toast("La simulación no pudo ejecutarse");
+      }
+    }
+
+    function syncRangeLabels() {
+      const signed = (value) => `${Number(value)>=0?"+" : ""}${value} pp`;
+      document.getElementById("utilValue").textContent = signed(document.getElementById("utilSlider").value);
+      document.getElementById("atmValue").textContent = signed(document.getElementById("atmSlider").value);
+      document.getElementById("payValue").textContent = signed(document.getElementById("paySlider").value);
+    }
+
+    ["productFilter","occupationFilter","digitalFilter","cohortFilter"].forEach(id => {
+      document.getElementById(id).addEventListener("change", refresh);
+    });
+    document.getElementById("resetFilters").addEventListener("click", () => {
+      ["productFilter","occupationFilter","digitalFilter","cohortFilter"].forEach(id => document.getElementById(id).value = "");
+      refresh();
+    });
+    ["utilSlider","atmSlider","paySlider"].forEach(id => document.getElementById(id).addEventListener("input", syncRangeLabels));
+    document.getElementById("simulateBtn").addEventListener("click", simulate);
+    document.getElementById("clientSelect").addEventListener("change", () => {
+      const base = lastClients.find(r => String(r.id) === document.getElementById("clientSelect").value);
+      if (base) {
+        const scoringAvailable = Boolean(lastSummary && lastSummary.scoring_available);
+        document.getElementById("baseProbability").textContent = scoringAvailable ? pct(base.p) : "—";
+        document.getElementById("newProbability").textContent = scoringAvailable ? pct(base.p) : "—";
+        document.getElementById("simExposure").textContent = scoringAvailable ? euro.format(base.el || 0) : "—";
+      }
+    });
+
+    const sidebar = document.querySelector(".sidebar");
+    const mobileMenu = document.getElementById("mobileMenu");
+    mobileMenu.addEventListener("click", () => {
+      const expanded = mobileMenu.getAttribute("aria-expanded") === "true";
+      mobileMenu.setAttribute("aria-expanded", String(!expanded));
+      mobileMenu.setAttribute("aria-label", expanded ? "Abrir navegación" : "Cerrar navegación");
+      sidebar.classList.toggle("open", !expanded);
+    });
+    document.querySelectorAll(".nav-item").forEach(link => {
+      link.addEventListener("click", () => {
+        document.querySelectorAll(".nav-item").forEach(item => item.classList.remove("active"));
+        link.classList.add("active");
+        sidebar.classList.remove("open");
+        mobileMenu.setAttribute("aria-expanded", "false");
+      });
+    });
+
+    refresh();
+  </script>
+</body>
+</html>

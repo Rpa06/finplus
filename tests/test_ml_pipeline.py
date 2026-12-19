@@ -69,6 +69,14 @@ def test_validate_features_against_contract_rejects_leakage_and_missing(ml):
         ml.validate_features_against_contract(valid_cols[:-1], contract)
 
 
+def test_metadata_join_skips_columns_already_in_model_features(ml):
+    metadata = ml.metadata_columns_to_join(
+        ["CLIENT_ID", "NAME_PRODUCT_TYPE", "OCCUPATION", "DIGITAL_CLIENT"],
+        ["CLIENT_ID", "DIGITAL_CLIENT"],
+    )
+    assert metadata == ["NAME_PRODUCT_TYPE", "OCCUPATION"]
+
+
 def test_prepare_onnx_inputs_shapes_and_masks(ml):
     contract = ml.load_model_contract(MODEL_DIR)
     df = _make_synthetic_frame(contract, n_rows=10)

@@ -80,6 +80,34 @@ def test_store_handles_missing_artifacts(server_module, tmp_path):
     assert charts["matriz_prescriptiva"] == []
 
 
+def test_store_uses_observed_clients_without_claiming_predictions(server_module, tmp_path):
+    raw_clients = tmp_path / "CLIENTS.csv"
+    raw_clients.write_text(
+        "CLIENT_ID,NON_COMPLIANT_CONTRACT,NAME_PRODUCT_TYPE,OCCUPATION,DIGITAL_CLIENT,AMOUNT_PRODUCT\n"
+        "C1,1,PRODUCT 1,Payroll,1,10000\n"
+        "C2,0,PRODUCT 2,Students,0,5000\n",
+        encoding="utf-8",
+    )
+    store = server_module.PortfolioStore(tmp_path / "serving", raw_clients_path=raw_clients)
+
+    summary = store.summary({})
+    clients = store.clients({"limit": ["1"]})
+    charts = store.charts({})
+
+    assert summary["total_clientes"] == 2
+    assert summary["morosidad_observada"] == 0.5
+    assert summary["morosidad_predicha"] is None
+    assert summary["scoring_available"] is False
+    assert summary["importe_cartera"] == 15000.0
+    assert summary["importe_medio"] == 7500.0
+    assert summary["tasa_cliente_digital"] == 0.5
+    assert clients["clients"][0]["id"] == "C1"
+    assert charts["observado_por_ocupacion"][0]["label"] == "Payroll"
+    assert charts["observado_por_producto"][0]["label"] == "PRODUCT 1"
+    assert charts["observado_por_digital"][0]["label"] == "Cliente digital"
+    assert store.filter_options()["products"] == ["PRODUCT 1", "PRODUCT 2"]
+
+
 def test_simulation_is_bounded_and_uses_client_base(server_module, tmp_path):
     store = server_module.PortfolioStore(tmp_path)
     (tmp_path / "scored_portfolio.json").write_text(
@@ -95,3 +123,12 @@ def test_simulation_is_bounded_and_uses_client_base(server_module, tmp_path):
     assert result["base_probability"] == 0.4
     assert result["probability"] == pytest.approx(0.545)
     assert 0.0 <= result["probability"] <= 1.0
+
+
+def test_dashboard_is_served_at_root(server_module):
+    dashboard = ROOT / "app" / "dashboard.html"
+    assert dashboard.is_file()
+    html = dashboard.read_text(encoding="utf-8")
+    assert "FinPlus" in html
+    assert "/api/summary" in html
+    assert "/api/simulate" in html

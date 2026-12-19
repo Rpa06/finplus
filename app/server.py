@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -26,6 +28,27 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _binary_flag(value: Any) -> int | None:
+    if value is None:
+        return None
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "si", "sí", "y"}:
+        return 1
+    if normalized in {"0", "false", "no", "n"}:
+        return 0
+    return None
+
+
 def load_json(name: str) -> dict[str, Any] | list[Any]:
     path = SERVING_DIR / name
     if not path.is_file():
@@ -39,8 +62,18 @@ def load_json(name: str) -> dict[str, Any] | list[Any]:
 
 
 class PortfolioStore:
-    def __init__(self, serving_dir: Path = SERVING_DIR):
+    def __init__(
+        self,
+        serving_dir: Path = SERVING_DIR,
+        raw_clients_path: Path | None = None,
+    ):
         self.serving_dir = serving_dir
+        self.raw_clients_path = raw_clients_path
+        if self.raw_clients_path is None and serving_dir == SERVING_DIR:
+            self.raw_clients_path = ROOT_DIR / "data" / "raw" / "CLIENTS.csv"
+        self._portfolio_cache: list[dict[str, Any]] | None = None
+        self._scoring_available = False
+        self._portfolio_lock = Lock()
 
     def _load(self, name: str) -> dict[str, Any] | list[Any]:
         path = self.serving_dir / name
@@ -54,8 +87,53 @@ class PortfolioStore:
 
     @property
     def portfolio(self) -> list[dict[str, Any]]:
-        payload = self._load("scored_portfolio.json")
-        return payload if isinstance(payload, list) else []
+        if self._portfolio_cache is not None:
+            return self._portfolio_cache
+
+        with self._portfolio_lock:
+            if self._portfolio_cache is not None:
+                return self._portfolio_cache
+
+            payload = self._load("scored_portfolio.json")
+            if isinstance(payload, list) and payload:
+                self._portfolio_cache = payload
+                self._scoring_available = True
+                return self._portfolio_cache
+
+            rows: list[dict[str, Any]] = []
+            if self.raw_clients_path is not None and self.raw_clients_path.is_file():
+                with self.raw_clients_path.open("r", encoding="utf-8-sig", newline="") as fh:
+                    for source in csv.DictReader(fh):
+                        rows.append({
+                            "id": source.get("CLIENT_ID"),
+                            "target": int(_safe_float(source.get("NON_COMPLIANT_CONTRACT"))),
+                            "product": source.get("NAME_PRODUCT_TYPE") or None,
+                            "occupation": source.get("OCCUPATION") or None,
+                            "digital": source.get("DIGITAL_CLIENT") or None,
+                            "has_card": None,
+                            "amount": _optional_float(source.get("AMOUNT_PRODUCT")),
+                            "p": None,
+                            "el": None,
+                            "savings": None,
+                            "hi_conf": None,
+                            "archetype": None,
+                            "action": None,
+                        })
+            self._portfolio_cache = rows
+        return self._portfolio_cache
+
+    @property
+    def scoring_available(self) -> bool:
+        _ = self.portfolio
+        return self._scoring_available
+
+    def filter_options(self) -> dict[str, Any]:
+        rows = self.portfolio
+        return {
+            "products": sorted({str(row["product"]) for row in rows if row.get("product")}),
+            "occupations": sorted({str(row["occupation"]) for row in rows if row.get("occupation")}),
+            "card_cohort_available": self.scoring_available,
+        }
 
     def filter_portfolio(self, params: dict[str, list[str]]) -> list[dict[str, Any]]:
         rows = self.portfolio
@@ -74,10 +152,10 @@ class PortfolioStore:
                 if str(row.get("digital") if row.get("digital") is not None else "") != expected:
                     return False
             if cohort in {"with_card", "con_tarjeta", "1", "true"}:
-                if int(row.get("has_card", 0)) != 1:
+                if row.get("has_card") is None or int(row.get("has_card", 0)) != 1:
                     return False
             if cohort in {"without_card", "sin_tarjeta", "0", "false"}:
-                if int(row.get("has_card", 0)) != 0:
+                if row.get("has_card") is None or int(row.get("has_card", 0)) != 0:
                     return False
             return True
 
@@ -89,8 +167,24 @@ class PortfolioStore:
         quality = self._load("data_quality_report.json")
         metrics_payload = metrics if isinstance(metrics, dict) else {}
         quality_payload = quality if isinstance(quality, dict) else {}
+        portfolio_loaded = bool(self.portfolio)
+        amount_values = [
+            amount for amount in (_optional_float(row.get("amount")) for row in rows)
+            if amount is not None
+        ]
+        digital_values = [
+            value for value in (_binary_flag(row.get("digital")) for row in rows)
+            if value is not None
+        ]
+        contractual_amount = sum(amount_values) if amount_values else None
+        average_amount = (
+            contractual_amount / len(amount_values) if contractual_amount is not None else None
+        )
+        digital_rate = (
+            sum(digital_values) / len(digital_values) if digital_values else None
+        )
 
-        if rows:
+        if rows and self.scoring_available:
             count = len(rows)
             observed = sum(int(row.get("target", 0)) for row in rows) / count
             predicted = sum(_safe_float(row.get("p")) for row in rows) / count
@@ -105,6 +199,21 @@ class PortfolioStore:
             stress_rate = stressed / len(card_rows) if card_rows else 0.0
             high_confidence = sum(1 for row in rows if bool(row.get("hi_conf"))) / count
             savings = sum(_safe_float(row.get("savings")) for row in rows)
+        elif rows:
+            count = len(rows)
+            observed = sum(int(row.get("target", 0)) for row in rows) / count
+            predicted = None
+            exposure = None
+            stress_rate = None
+            high_confidence = None
+            savings = None
+        elif portfolio_loaded:
+            observed = None
+            predicted = None
+            exposure = None
+            stress_rate = None
+            high_confidence = None
+            savings = None
         else:
             kpis = metrics_payload.get("kpis", {}) if isinstance(metrics_payload, dict) else {}
             target = quality_payload.get("target", {}) if isinstance(quality_payload, dict) else {}
@@ -112,21 +221,28 @@ class PortfolioStore:
             target_count = int(counts.get("1", 0))
             total = int(counts.get("0", 0)) + target_count
             observed = target_count / total if total else _safe_float(kpis.get("observed_default_rate"))
-            predicted = _safe_float(kpis.get("predicted_default_rate"))
-            exposure = _safe_float(kpis.get("total_expected_loss"))
-            stress_rate = _safe_float(kpis.get("card_liquidity_stress_rate"))
-            high_confidence = _safe_float(kpis.get("high_confidence_coverage"))
-            savings = _safe_float(kpis.get("estimated_savings"))
+            predicted = _optional_float(kpis.get("predicted_default_rate"))
+            exposure = _optional_float(kpis.get("total_expected_loss"))
+            stress_rate = _optional_float(kpis.get("card_liquidity_stress_rate"))
+            high_confidence = _optional_float(kpis.get("high_confidence_coverage"))
+            savings = _optional_float(kpis.get("estimated_savings"))
 
         return {
-            "morosidad_observada": round(observed, 6),
-            "morosidad_predicha": round(predicted, 6),
-            "exposicion_riesgo": round(exposure, 2),
-            "estres_liquidez_tarjetas": round(stress_rate, 6),
-            "cobertura_alta_confianza": round(high_confidence, 6),
-            "ahorro_potencial": round(savings, 2),
-            "total_clientes": len(rows),
-            "artefactos_modelo_disponibles": bool(rows or metrics_payload),
+            "morosidad_observada": round(observed, 6) if observed is not None else None,
+            "morosidad_predicha": round(predicted, 6) if predicted is not None else None,
+            "exposicion_riesgo": round(exposure, 2) if exposure is not None else None,
+            "estres_liquidez_tarjetas": round(stress_rate, 6) if stress_rate is not None else None,
+            "cobertura_alta_confianza": round(high_confidence, 6) if high_confidence is not None else None,
+            "ahorro_potencial": round(savings, 2) if savings is not None else None,
+            "importe_cartera": round(contractual_amount, 2) if contractual_amount is not None else None,
+            "importe_medio": round(average_amount, 2) if average_amount is not None else None,
+            "tasa_cliente_digital": round(digital_rate, 6) if digital_rate is not None else None,
+            "total_clientes": len(rows) if portfolio_loaded else int(
+                (quality_payload.get("row_counts", {}) or {}).get("client", 0)
+            ),
+            "artefactos_modelo_disponibles": self.scoring_available or bool(metrics_payload),
+            "scoring_available": self.scoring_available,
+            "datos_observados_disponibles": portfolio_loaded or bool(quality_payload),
         }
 
     def charts(self, params: dict[str, list[str]]) -> dict[str, Any]:
@@ -142,6 +258,34 @@ class PortfolioStore:
             if isinstance(trends, dict) and "monthly" in trends
             else {"monthly": [], "monthly_by_target": []}
         )
+        def summarize_observed_segments(key_for: Any) -> list[dict[str, Any]]:
+            grouped: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                label = str(key_for(row) or "Sin dato")
+                segment = grouped.setdefault(label, {"count": 0, "defaults": 0, "amount": 0.0})
+                segment["count"] += 1
+                segment["defaults"] += int(row.get("target", 0))
+                segment["amount"] += _safe_float(row.get("amount"))
+            return [
+                {
+                    "label": label,
+                    "count": segment["count"],
+                    "observed_default_rate": segment["defaults"] / segment["count"],
+                    "total_amount": round(segment["amount"], 2),
+                }
+                for label, segment in sorted(
+                    grouped.items(), key=lambda item: item[1]["count"], reverse=True
+                )
+            ]
+
+        observed_segments = summarize_observed_segments(lambda row: row.get("occupation"))
+        observed_by_product = summarize_observed_segments(lambda row: row.get("product"))
+        observed_by_digital = summarize_observed_segments(
+            lambda row: {
+                1: "Cliente digital",
+                0: "No digital",
+            }.get(_binary_flag(row.get("digital")))
+        )
         return {
             "temporal": temporal_payload,
             "matriz_prescriptiva": [
@@ -155,6 +299,10 @@ class PortfolioStore:
                 for row in rows
             ],
             "arquetipos": archetypes if isinstance(archetypes, dict) else {"archetypes": []},
+            "observado_por_ocupacion": observed_segments,
+            "observado_por_producto": observed_by_product,
+            "observado_por_digital": observed_by_digital,
+            "scoring_available": self.scoring_available,
             "modelos": (metrics.get("models", {}) if isinstance(metrics, dict) else {}),
             "conformidad": conformal if isinstance(conformal, dict) else {"by_cohort": {}},
             "prescriptivo": prescriptive if isinstance(prescriptive, dict) else {"actions": []},
@@ -168,8 +316,14 @@ class PortfolioStore:
         except (TypeError, ValueError):
             limit = 100
         rows = self.filter_portfolio(params)
-        ranked = sorted(rows, key=lambda row: _safe_float(row.get("el")), reverse=True)
-        return {"total": len(rows), "limit": limit, "clients": ranked[:limit]}
+        sort_field = "el" if self.scoring_available else "amount"
+        ranked = sorted(rows, key=lambda row: _safe_float(row.get(sort_field)), reverse=True)
+        return {
+            "total": len(rows),
+            "limit": limit,
+            "scoring_available": self.scoring_available,
+            "clients": ranked[:limit],
+        }
 
     def simulate(self, payload: dict[str, Any]) -> dict[str, Any]:
         client_id = payload.get("client_id")
@@ -235,6 +389,22 @@ class FinPlusHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self._json(204, {})
 
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        if path == "/":
+            dashboard = APP_DIR / "dashboard.html"
+            content = dashboard.read_bytes() if dashboard.is_file() else b""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
@@ -261,8 +431,12 @@ class FinPlusHandler(BaseHTTPRequestHandler):
             self._json(200, {
                 "status": "ok",
                 "portfolio_loaded": len(self.store.portfolio) > 0,
+                "scoring_available": self.store.scoring_available,
                 "serving_dir": str(self.store.serving_dir),
             })
+            return
+        if path == "/api/filters":
+            self._json(200, self.store.filter_options())
             return
         if path == "/api/summary":
             self._json(200, self.store.summary(params))

@@ -150,6 +150,18 @@ def validate_features_against_contract(columns: list[str], contract: dict[str, A
         raise ValueError("Falta la columna de cohorte 'has_card' en gold_model_features")
 
 
+def metadata_columns_to_join(
+    client_columns: list[str], feature_columns: list[str]
+) -> list[str]:
+    """Devuelve metadatos de cliente que aún no estén incluidos en las features."""
+    feature_names = set(feature_columns)
+    return [
+        name
+        for name in ("NAME_PRODUCT_TYPE", "OCCUPATION", "DIGITAL_CLIENT")
+        if name in client_columns and name not in feature_names
+    ]
+
+
 def _safe_binary_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> dict[str, float | None]:
     """Calcula PR-AUC, ROC-AUC y Brier Score de forma segura frente a una sola clase."""
     y_t = np.asarray(y_true, dtype=np.float64)
@@ -884,7 +896,10 @@ def run(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
             )
 
         # 2. Carga consolidada para inferencia ONNX, GMM, LightGBM, Conformal y Prescripción
-        meta_cols = [c for c in ("NAME_PRODUCT_TYPE", "OCCUPATION", "DIGITAL_CLIENT") if c in client_spark.columns]
+        meta_cols = metadata_columns_to_join(
+            client_spark.columns,
+            features_spark.columns,
+        )
         meta_spark = client_spark.select(id_col, *meta_cols)
         pdf = features_spark.join(meta_spark, on=id_col, how="left").toPandas()
         for col in ("NAME_PRODUCT_TYPE", "OCCUPATION", "DIGITAL_CLIENT"):
