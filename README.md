@@ -48,6 +48,7 @@ la API reutiliza el bundle de `artifacts/serving/` generado por la Capa 2.
 El servicio REST escucha en `http://localhost:8000` y expone:
 
 - `GET /api/health`
+- `GET /api/filters`
 - `GET /api/summary`
 - `GET /api/charts`
 - `GET /api/clients`
@@ -56,6 +57,11 @@ El servicio REST escucha en `http://localhost:8000` y expone:
 Los filtros globales aceptados son `product`/`NAME_PRODUCT_TYPE`,
 `occupation`/`OCCUPATION`, `digital`/`DIGITAL_CLIENT` y
 `cohort` (`with_card` o `without_card`). `/api/clients` admite `limit`.
+Si no existe `scored_portfolio.json`, el dashboard usa los datos observados de
+`data/raw/CLIENTS.csv` para exploración, filtros y segmentos; no muestra esos
+resultados como predicciones. La simulación y las métricas que requieren un
+modelo permanecen desactivadas/no disponibles hasta generar el bundle de
+scoring con `docker compose up --build`.
 
 Ejemplo de simulación:
 

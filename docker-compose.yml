@@ -18,4 +18,5 @@ services:
     volumes:
       - ./artifacts/serving:/workspace/artifacts/serving:ro
       - ./app:/workspace/app:ro
+      - ./data/raw:/workspace/data/raw:ro
     command: ["python", "app/server.py"]
