@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FinPlus | Riesgo contractual</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --navy:#102a43; --blue:#1769aa; --teal:#148a82; --red:#c64f54;
+      --amber:#d28a16; --ink:#1d2935; --muted:#637487; --line:#dce4ec;
+      --surface:#fff; --canvas:#f3f6f9;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--canvas); color:var(--ink); font:14px "Segoe UI",Arial,sans-serif; }
+    .shell { display:grid; grid-template-columns:220px minmax(0,1fr); min-height:100vh; }
+    aside { position:sticky; top:0; height:100vh; padding:24px 16px; background:var(--navy); color:#fff; }
+    .brand { margin:0 10px 28px; font-size:17px; font-weight:800; letter-spacing:.08em; }
+    .brand small { display:block; margin-top:4px; color:#aabed0; font-size:10px; font-weight:500; letter-spacing:.12em; }
+    .nav-label { margin:20px 10px 8px; color:#8ea5b8; font-size:10px; letter-spacing:.13em; }
+    nav a { display:block; padding:11px 10px; border-radius:7px; color:#d5e0e8; text-decoration:none; font-size:13px; }
+    nav a:hover { background:#1b3c58; color:#fff; }
+    main { min-width:0; }
+    header { position:sticky; z-index:5; top:0; display:flex; justify-content:space-between; align-items:center; gap:12px; padding:16px 24px; border-bottom:1px solid var(--line); background:#fff; }
+    h1 { margin:0; font-size:19px; }
+    header p { margin:4px 0 0; color:var(--muted); font-size:11px; }
+    .status { color:var(--muted); font-size:11px; white-space:nowrap; }
+    .content { padding:18px 24px 32px; }
+    .notice { margin-bottom:14px; padding:11px 13px; border:1px solid #f0d7a8; border-radius:8px; background:#fff9eb; color:#6d521f; font-size:11px; line-height:1.55; }
+    .filters { display:grid; grid-template-columns:repeat(4,minmax(130px,1fr)) auto; gap:10px; align-items:end; margin-bottom:14px; }
+    label { display:block; margin-bottom:5px; color:var(--muted); font-size:10px; font-weight:700; text-transform:uppercase; }
+    select,input,button { min-height:36px; border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); font:inherit; }
+    select,input { width:100%; padding:0 9px; }
+    .multi-filter { position:relative; min-width:0; z-index:4; }
+    .multi-filter details>summary { min-height:36px; overflow:hidden; padding:9px 28px 8px 9px; border:1px solid var(--line); border-radius:7px; background:#fff; cursor:pointer; font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+    .multi-filter details>summary::marker { content:""; }
+    .multi-filter details>summary::after { position:absolute; right:10px; content:"▾"; color:var(--muted); }
+    .multi-options { position:absolute; top:calc(100% + 4px); left:0; z-index:10; display:none; width:max(100%,190px); max-height:250px; overflow:auto; padding:7px; border:1px solid var(--line); border-radius:7px; background:#fff; box-shadow:0 8px 20px #102a4322; }
+    .multi-filter details[open] .multi-options { display:grid; gap:2px; }
+    .multi-option { display:flex; align-items:center; gap:8px; margin:0; padding:7px 5px; border-radius:4px; color:var(--ink); cursor:pointer; font-size:12px; font-weight:400; text-transform:none; }
+    .multi-option:hover { background:#f3f6f9; }
+    .multi-option input { width:auto; min-height:0; margin:0; }
+    .multi-filter[data-disabled="true"] { opacity:.55; }
+    .multi-filter[data-disabled="true"] summary { pointer-events:none; }
+    button { padding:0 14px; border:0; background:var(--navy); color:#fff; font-weight:700; cursor:pointer; }
+    button.secondary { border:1px solid var(--line); background:#fff; color:var(--navy); }
+    .kpis { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin-bottom:12px; }
+    .kpi,.card { min-width:0; border:1px solid var(--line); border-radius:9px; background:var(--surface); }
+    .kpi { padding:13px; border-top:3px solid var(--accent,var(--blue)); }
+    .kpi-label { color:var(--muted); font-size:10px; font-weight:700; text-transform:uppercase; }
+    .kpi-value { margin-top:8px; font-size:clamp(16px,2vw,23px); font-weight:800; letter-spacing:-.03em; overflow-wrap:anywhere; }
+    .kpi-note { margin-top:5px; color:var(--muted); font-size:10px; }
+    .grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:12px; }
+    .card { grid-column:span 4; padding:14px; scroll-margin-top:78px; }
+    .card.span6 { grid-column:span 6; }
+    .card.span12 { grid-column:span 12; }
+    .card-pair { grid-column:span 12; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    .card-pair .card { grid-column:auto; }
+    .card h2 { margin:0; font-size:13px; }
+    .subtitle { margin-top:4px; color:var(--muted); font-size:10px; }
+    .chart-box { position:relative; height:230px; margin-top:10px; }
+    .chart-box.tall { height:270px; }
+    .search-row { display:grid; grid-template-columns:minmax(180px,1fr) auto; gap:8px; max-width:520px; margin:14px 0; }
+    .profile { display:none; margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:8px; background:#f9fbfd; }
+    .profile.visible { display:block; }
+    .profile-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin-top:10px; }
+    .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .profile-item span { display:block; color:var(--muted); font-size:10px; }
+    .profile-item strong { display:block; margin-top:4px; font-size:13px; overflow-wrap:anywhere; }
+    .metric-value { display:flex; align-items:center; gap:6px; }
+    .metric-value small { color:inherit; font-size:9px; font-weight:600; }
+    .metric-value::before { width:9px; height:9px; border-radius:50%; content:""; flex:none; }
+    .metric-value.good { color:#176b3a; }
+    .metric-value.good::before { background:#218c50; }
+    .metric-value.bad { color:#a9333b; }
+    .metric-value.bad::before { background:#c64f54; }
+    .metric-value.neutral { color:#775814; }
+    .metric-value.neutral::before { background:#d28a16; }
+    .metric-legend { display:flex; flex-wrap:wrap; gap:10px; margin:9px 0 2px; color:var(--muted); font-size:10px; }
+    .metric-legend span { white-space:nowrap; }
+    .metric-legend i { display:inline-block; width:8px; height:8px; margin-right:4px; border-radius:50%; }
+    .metric-legend .good { background:#218c50; }
+    .metric-legend .bad { background:#c64f54; }
+    .metric-legend .neutral { background:#d28a16; }
+    .table-wrap { max-height:330px; overflow:auto; }
+    table { width:100%; border-collapse:collapse; font-size:11px; }
+    th,td { padding:9px 7px; border-bottom:1px solid #edf1f5; text-align:left; }
+    th { position:sticky; top:0; background:#fff; color:var(--muted); font-size:9px; text-transform:uppercase; }
+    .error { min-height:16px; color:var(--red); font-size:11px; }
+    @media(max-width:1100px) { .filters { grid-template-columns:repeat(2,minmax(0,1fr)); } .kpis { grid-template-columns:repeat(3,minmax(0,1fr)); } .card { grid-column:span 6; } .metric-grid { grid-template-columns:1fr; } }
+    @media(max-width:760px) {
+      .shell { grid-template-columns:1fr; } aside { position:static; height:auto; padding:13px 15px; }
+      .brand { margin:0 4px 10px; } .brand small { display:inline; margin-left:8px; }
+      .nav-label { display:none; } nav { display:flex; flex-wrap:wrap; gap:3px; }
+      nav a { padding:8px; font-size:11px; } header { padding:13px 15px; }
+      .content { padding:13px; } .filters { grid-template-columns:1fr 1fr; }
+      .kpis { grid-template-columns:1fr 1fr; } .card,.card.span6,.card.span12 { grid-column:span 12; }
+      .card-pair { grid-template-columns:1fr; }
+      .profile-grid { grid-template-columns:1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <div class="brand">FINPLUS<small>RIESGO CONTRACTUAL</small></div>
+      <div class="nav-label">EXPLORACIÓN</div>
+      <nav>
+        <a href="#overview">Resumen ejecutivo</a>
+        <a href="#eda">Análisis de cartera</a>
+        <a href="#model">Evaluación del modelo</a>
+        <a href="#clients">Perfil de cliente</a>
+      </nav>
+    </aside>
+    <main>
+      <header>
+        <div><h1 id="overview">Circunstancia de incumplimiento contractual</h1><p>Panel ejecutivo de cartera · análisis histórico y exploratorio</p></div>
+        <div class="status" id="apiStatus">Conectando…</div>
+      </header>
+      <div class="content">
+        <div class="notice">
+          La etiqueta disponible es <strong>NON_COMPLIANT_CONTRACT</strong>: describe un incumplimiento contractual observado en los datos.
+          No demuestra mora futura, pérdida esperada ni causalidad. El score del modelo es experimental, retrospectivo y no debe usarse
+          para aprobar, rechazar o modificar crédito de forma automática.
+        </div>
+        <section class="filters" aria-label="Filtros de cartera">
+          <div class="multi-filter" id="productFilter"><label>Producto · multiselección</label><details><summary>Todos</summary><div class="multi-options" role="group" aria-label="Producto"></div></details></div>
+          <div class="multi-filter" id="occupationFilter"><label>Ocupación · multiselección</label><details><summary>Todas</summary><div class="multi-options" role="group" aria-label="Ocupación"></div></details></div>
+          <div class="multi-filter" id="digitalFilter"><label>Canal digital · multiselección</label><details><summary>Todos</summary><div class="multi-options" role="group" aria-label="Canal digital"></div></details></div>
+          <div class="multi-filter" id="cohortFilter"><label>Cohorte conductual · multiselección</label><details><summary>Todas</summary><div class="multi-options" role="group" aria-label="Cohorte conductual"></div></details></div>
+          <button class="secondary" id="resetFilters">Restablecer</button>
+        </section>
+        <section class="kpis" id="overviewKpis">
+          <article class="kpi" style="--accent:#1769aa"><div class="kpi-label">Clientes analizados</div><div class="kpi-value" id="kpiClients">—</div><div class="kpi-note">Con los filtros seleccionados</div></article>
+          <article class="kpi" style="--accent:#c64f54"><div class="kpi-label">Incumplimiento observado</div><div class="kpi-value" id="kpiRate">—</div><div class="kpi-note" id="kpiCases">Casos observados</div></article>
+          <article class="kpi" style="--accent:#d28a16"><div class="kpi-label">Importe contractual</div><div class="kpi-value" id="kpiAmount">—</div><div class="kpi-note">No representa pérdida ni exposición en mora</div></article>
+          <article class="kpi" style="--accent:#148a82"><div class="kpi-label">Importe de contratos incumplidos</div><div class="kpi-value" id="kpiNoncompliantAmount">—</div><div class="kpi-note">Importe contractual histórico asociado</div></article>
+          <article class="kpi" style="--accent:#7c66d8"><div class="kpi-label">Cobertura conductual</div><div class="kpi-value" id="kpiBehavior">—</div><div class="kpi-note">Clientes presentes en datos de tarjeta</div></article>
+        </section>
+        <section class="grid" id="eda">
+          <article class="card span6"><h2>Incumplimiento por producto</h2><div class="subtitle">Barras: clientes totales y clientes con incumplimiento observado</div><div class="chart-box"><canvas id="productChart"></canvas></div></article>
+          <article class="card span6"><h2>Incumplimiento por ocupación</h2><div class="subtitle">Conteos comparables; el detalle está disponible al pasar sobre las barras</div><div class="chart-box"><canvas id="occupationChart"></canvas></div></article>
+          <article class="card"><h2>Incumplimiento por edad</h2><div class="subtitle">Clientes totales frente a incumplimientos observados</div><div class="chart-box"><canvas id="ageChart"></canvas></div></article>
+          <article class="card"><h2>Incumplimiento por importe</h2><div class="subtitle">Clientes totales frente a incumplimientos observados</div><div class="chart-box"><canvas id="amountChart"></canvas></div></article>
+          <article class="card"><h2>Incumplimiento por canal digital</h2><div class="subtitle">Comparación descriptiva, no causal</div><div class="chart-box"><canvas id="digitalChart"></canvas></div></article>
+          <article class="card span6"><h2>Incumplimiento por cohorte de tarjeta</h2><div class="subtitle">Clientes totales frente a incumplimientos observados</div><div class="chart-box"><canvas id="behaviorChart"></canvas></div></article>
+          <article class="card span6"><h2>Evolución conductual e incumplimiento histórico</h2><div class="subtitle">Serie global: promedios mensuales y proporción de clientes activos con etiqueta histórica de incumplimiento. No representa mora mensual ni cambia con los filtros.</div><div class="chart-box"><canvas id="temporalChart"></canvas></div></article>
+          <div class="card-pair">
+            <article class="card"><h2>Clientes con incumplimiento por segmento</h2><div class="subtitle">Compara clientes totales con clientes que tienen la etiqueta contractual observada</div><label for="segmentFilter">Agrupar por</label><select id="segmentFilter"><option value="by_age">Tramo de edad</option><option value="by_product">Tipo de producto</option><option value="by_occupation">Ocupación</option><option value="by_amount">Importe contractual</option><option value="by_digital">Canal digital</option><option value="by_behavioral">Cohorte de tarjeta</option></select><div class="chart-box"><canvas id="segmentChart"></canvas></div></article>
+            <article class="card"><h2>Participación del segmento en el incumplimiento total</h2><div class="subtitle">De todos los clientes con incumplimiento, porcentaje correspondiente a cada grupo</div><div class="chart-box"><canvas id="segmentShareChart"></canvas></div></article>
+          </div>
+        </section>
+        <section class="grid" id="model" style="margin-top:12px">
+          <article class="card span6"><h2>Evaluación fuera de entrenamiento</h2><div class="subtitle">Test estratificado aleatorio · no es validación temporal</div><div class="chart-box"><canvas id="metricsChart"></canvas></div></article>
+          <article class="card span6"><h2>Lectura de métricas</h2><div class="subtitle">Semáforo de desempeño del modelo frente a referencias, no del riesgo de cada cliente</div><div class="metric-legend"><span><i class="good"></i>Mejor que referencia</span><span><i class="neutral"></i>Similar o sin referencia</span><span><i class="bad"></i>Peor que referencia</span></div><div id="metricsText" class="profile-grid metric-grid"></div></article>
+          <article class="card span12"><h2>¿Qué significa el score?</h2><p class="subtitle">Es una estimación del modelo para ordenar prioridades: cuanto más alto, más se parece el perfil a clientes que tuvieron incumplimiento en el histórico. Ayuda a decidir qué casos revisar primero; no es una probabilidad exacta ni asegura que el cliente vaya a caer en mora.</p></article>
+        </section>
+        <section class="grid" id="clients" style="margin-top:12px">
+          <article class="card span12">
+            <h2>Consulta de cliente</h2><div class="subtitle">Características observadas y, si está disponible, score exploratorio</div>
+            <div class="search-row"><input id="clientSearch" type="search" placeholder="Introduce el identificador de cliente" aria-label="Identificador de cliente"><button id="searchClient">Consultar</button></div>
+            <div id="profile" class="profile" aria-live="polite"></div><div class="error" id="profileError"></div>
+          </article>
+          <article class="card span12">
+            <h2>Clientes ordenados por score del modelo</h2><div class="subtitle">Estimación experimental de la etiqueta histórica de incumplimiento. No es una probabilidad calibrada ni una predicción garantizada de mora.</div>
+            <div class="table-wrap"><table><thead><tr><th>Cliente</th><th>Producto</th><th>Score del modelo (orientativo)</th><th>Resultado contractual observado</th><th>Importe contractual</th></tr></thead><tbody id="clientRows"><tr><td colspan="5">Cargando…</td></tr></tbody></table></div>
+          </article>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script>
+    const money = new Intl.NumberFormat("es-ES", {style:"currency",currency:"EUR",maximumFractionDigits:0});
+    const number = new Intl.NumberFormat("es-ES");
+    const charts = {};
+    let currentChartsData = null;
+    const filters = ["productFilter","occupationFilter","digitalFilter","cohortFilter"];
+    const filterDefaults = {productFilter:"Todos",occupationFilter:"Todas",digitalFilter:"Todos",cohortFilter:"Todas"};
+    const pct = value => value == null || !Number.isFinite(Number(value)) ? "N/D" : `${(Number(value)*100).toFixed(1)}%`;
+    const fmt = value => value == null || !Number.isFinite(Number(value)) ? "N/D" : number.format(Number(value));
+    const esc = value => String(value ?? "—").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const query = () => {
+      const params = new URLSearchParams();
+      const names = {productFilter:"product",occupationFilter:"occupation",digitalFilter:"digital",cohortFilter:"cohort"};
+      for (const [id,key] of Object.entries(names)) {
+        for (const input of document.querySelectorAll(`#${id} input:checked`)) params.append(key,input.value);
+      }
+      return params.toString();
+    };
+    async function getJSON(url) {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Error HTTP ${response.status}`);
+      return response.json();
+    }
+    function put(id,value) { document.getElementById(id).textContent = value; }
+    function draw(id,type,labels,datasets,options={}) {
+      if (typeof Chart === "undefined") throw new Error("No se pudo cargar Chart.js");
+      if (charts[id]) charts[id].destroy();
+      const baseOptions = {
+        responsive:true,
+        maintainAspectRatio:false,
+        plugins:{legend:{position:"bottom",labels:{boxWidth:9,font:{size:10}}}}
+      };
+      if (type !== "pie") {
+        baseOptions.scales = {y:{beginAtZero:true},x:{ticks:{font:{size:9}}}};
+      }
+      charts[id] = new Chart(document.getElementById(id), {
+        type, data:{labels,datasets}, options:{...baseOptions,...options}
+      });
+    }
+    function mixChart(id,rows) {
+      const ordered = [...rows].sort((a,b)=>(b.observed_rate??-1)-(a.observed_rate??-1));
+      const chartBox = document.getElementById(id).parentElement;
+      chartBox.style.height = "260px";
+      chartBox.style.width = "100%";
+      const labels = ordered.map(r=>r.label);
+      draw(id,"bar",labels,[
+        {label:"Clientes totales",data:ordered.map(r=>r.count),backgroundColor:"rgba(23,105,170,.7)"},
+        {label:"Clientes con incumplimiento observado",data:ordered.map(r=>r.positive_count),backgroundColor:"#c64f54"}
+      ],{
+        plugins:{
+          legend:{position:"bottom",labels:{boxWidth:9,font:{size:10}}},
+          tooltip:{callbacks:{label:context=>{
+            const row = ordered[context.dataIndex];
+            return context.datasetIndex===1
+              ? `Incumplimiento observado: ${fmt(context.raw)} clientes (${pct(row.observed_rate)})`
+              : `Clientes totales: ${fmt(context.raw)}`;
+          }}}
+        },
+        scales:{x:{ticks:{autoSkip:false,maxRotation:60,minRotation:30,font:{size:9}}},y:{beginAtZero:true,title:{display:true,text:"Número de clientes"},ticks:{precision:0}}}
+      });
+    }
+    function contributionChart(id,rows) {
+      const ordered = [...rows].sort((a,b)=>(b.positive_share??-1)-(a.positive_share??-1));
+      const chartBox = document.getElementById(id).parentElement;
+      chartBox.style.height = "260px";
+      chartBox.style.width = "100%";
+      const labels = ordered.map(r=>r.label);
+      const colors = ["#c64f54","#1769aa","#d28a16","#148a82","#7c66d8","#8b5e3c","#718096"];
+      draw(id,"pie",labels,[{
+        label:"Participación del segmento en el incumplimiento total",
+        data:ordered.map(r=>r.positive_share),
+        backgroundColor:ordered.map((_,index)=>colors[index%colors.length]),
+        borderColor:"#fff",
+        borderWidth:2,
+        hoverOffset:6
+      }],{
+        plugins:{
+          legend:{position:"right",labels:{boxWidth:9,font:{size:10}}},
+          tooltip:{callbacks:{label:context=>`${ordered[context.dataIndex].label}: ${pct(context.raw)} · ${fmt(ordered[context.dataIndex].positive_count)} clientes`}}
+        }
+      });
+    }
+    function renderSegmentCharts(chartsData) {
+      const rows = chartsData[document.getElementById("segmentFilter").value]||[];
+      const positiveTotal = rows.reduce((total,row)=>total+row.positive_count,0);
+      mixChart("segmentChart",rows);
+      contributionChart("segmentShareChart",rows.map(row=>({
+        ...row,
+        positive_share:positiveTotal?row.positive_count/positiveTotal:null
+      })));
+    }
+    function updateMultiSummary(id) {
+      const root = document.getElementById(id);
+      const selected = root.querySelectorAll(".multi-options input:checked").length;
+      root.querySelector("summary").textContent = selected ? `${selected} seleccionados` : filterDefaults[id];
+    }
+    function populateMulti(id,items) {
+      const root = document.getElementById(id);
+      const previous = new Set([...root.querySelectorAll(".multi-options input:checked")].map(input=>input.value));
+      const options = root.querySelector(".multi-options");
+      options.innerHTML = items.map(item=>`<label class="multi-option"><input type="checkbox" value="${esc(item.value)}"${previous.has(item.value)?" checked":""}>${esc(item.label)}</label>`).join("");
+      updateMultiSummary(id);
+    }
+    async function refresh() {
+      put("apiStatus","Actualizando datos…");
+      try {
+        const qs = query();
+        const suffix = qs ? `?${qs}` : "";
+        const [summary,chartsData,options,clients] = await Promise.all([
+          getJSON(`/api/summary${suffix}`),getJSON(`/api/charts${suffix}`),getJSON("/api/filters"),getJSON(`/api/clients${suffix}${suffix?"&":"?"}limit=12`)
+        ]);
+        currentChartsData = chartsData;
+        populateMulti("productFilter",(options.products||[]).map(value=>({label:value,value})));
+        populateMulti("occupationFilter",(options.occupations||[]).map(value=>({label:value,value})));
+        populateMulti("digitalFilter",[{label:"Digital",value:"1"},{label:"No digital",value:"0"}]);
+        populateMulti("cohortFilter",[{label:"Con tarjeta",value:"with_card"},{label:"Sin tarjeta",value:"without_card"}]);
+        const cohortFilter = document.getElementById("cohortFilter");
+        cohortFilter.dataset.disabled = String(!options.card_cohort_available);
+        cohortFilter.querySelectorAll("input").forEach(input=>{input.disabled=!options.card_cohort_available;});
+        put("kpiClients",fmt(summary.total_clientes));
+        put("kpiRate",pct(summary.tasa_incumplimiento_observada));
+        put("kpiCases",`${fmt(summary.incumplimientos_observados)} incumplimientos observados`);
+        put("kpiAmount",summary.importe_cartera_contractual==null?"N/D":money.format(summary.importe_cartera_contractual));
+        put("kpiNoncompliantAmount",summary.importe_contratos_incumplidos==null?"N/D":money.format(summary.importe_contratos_incumplidos));
+        put("kpiBehavior",pct(summary.cobertura_conductual));
+        mixChart("productChart",chartsData.by_product||[]);
+        mixChart("occupationChart",chartsData.by_occupation||[]);
+        mixChart("ageChart",chartsData.by_age||[]);
+        mixChart("amountChart",chartsData.by_amount||[]);
+        mixChart("digitalChart",chartsData.by_digital||[]);
+        mixChart("behaviorChart",chartsData.by_behavioral||[]);
+        renderSegmentCharts(chartsData);
+        const months = ((chartsData.temporal||{}).monthly||[]).slice(-24);
+        draw("temporalChart","line",months.map(r=>r.month),[
+          {label:"Utilización",data:months.map(r=>r.utilization_mean),borderColor:"#1769aa",spanGaps:true},
+          {label:"Ratio ATM",data:months.map(r=>r.atm_ratio_mean),borderColor:"#d28a16",spanGaps:true},
+          {label:"Incumplimiento contractual observado",data:months.map(r=>r.observed_contract_noncompliance_rate??null),borderColor:"#c64f54",backgroundColor:"#c64f54",pointRadius:2,spanGaps:true}
+        ],{scales:{y:{beginAtZero:true,ticks:{callback:v=>`${Math.round(v*100)}%`}}}});
+        renderModel(chartsData.model_metrics||{});
+        renderClients(clients.clients||[],summary.scoring_available);
+        put("apiStatus",summary.scoring_available?"API conectada · modelo experimental":"API conectada · exploración observada");
+      } catch (error) {
+        put("apiStatus","Error de carga");
+        console.error(error);
+      }
+    }
+    function renderModel(metrics) {
+      const result = metrics.model||{};
+      const values = [
+        {label:"PR-AUC",value:pct(result.pr_auc),status:metricStatus(result.pr_auc,result.positive_rate,true),statusText:"vs prevalencia"},
+        {label:"Prevalencia test",value:pct(result.positive_rate)},
+        {label:"Lift top 10%",value:result.lift_top_decile==null?"N/D":`${Number(result.lift_top_decile).toFixed(2)}×`,status:metricStatus(result.lift_top_decile,1,true),statusText:"vs azar (1×)"},
+        {label:"Brier (modelo / baseline)",value:result.brier==null?"N/D":`${Number(result.brier).toFixed(3)} / ${Number(result.baseline_brier).toFixed(3)}`,status:metricStatus(result.brier,result.baseline_brier,false),statusText:"menor es mejor"},
+        {label:"ROC-AUC",value:result.roc_auc==null?"N/D":Number(result.roc_auc).toFixed(3),status:metricStatus(result.roc_auc,0.5,true),statusText:"vs azar (0,5)"},
+        {label:"MAE utilización t+1",value:metrics.behavioural_test?.next_observed_month_utilization?.mae==null?"N/D":`${Number(metrics.behavioural_test.next_observed_month_utilization.mae).toFixed(3)} · ${fmt(metrics.behavioural_test.next_observed_month_utilization.rows)} casos`},
+        {label:"MAE cobertura pago t+1",value:metrics.behavioural_test?.next_observed_month_payment_coverage?.mae==null?"N/D":`${Number(metrics.behavioural_test.next_observed_month_payment_coverage.mae).toFixed(3)} · ${fmt(metrics.behavioural_test.next_observed_month_payment_coverage.rows)} casos`},
+        {label:"Registros test",value:fmt(result.rows)}
+      ];
+      document.getElementById("metricsText").innerHTML = values.map(item=>`<div class="profile-item"><span>${esc(item.label)}</span><strong${item.status?` class="metric-value ${item.status}"`:""}>${item.status?`<span>${esc(item.value)}</span><small>${esc(item.statusText)}</small>`:esc(item.value)}</strong></div>`).join("");
+      draw("metricsChart","bar",["PR-AUC","Brier"],[
+        {label:"Lite",data:[result.pr_auc??0,result.brier??0],backgroundColor:[
+          metricColor(metricStatus(result.pr_auc,result.baseline_pr_auc,true)),
+          metricColor(metricStatus(result.brier,result.baseline_brier,false))
+        ]},
+        {label:"Baseline",data:[result.baseline_pr_auc??0,result.baseline_brier??0],backgroundColor:"#cbd5df"}
+      ],{scales:{y:{beginAtZero:true}}});
+    }
+    function metricStatus(value,reference,higherIsBetter) {
+      if (value==null||reference==null) return "neutral";
+      const metric = Number(value), baseline = Number(reference);
+      if (!Number.isFinite(metric)||!Number.isFinite(baseline)) return "neutral";
+      if (Math.abs(metric-baseline)<1e-9) return "neutral";
+      const better = higherIsBetter ? metric>baseline : metric<baseline;
+      return better?"good":"bad";
+    }
+    function metricColor(status) {
+      return status==="good"?"#218c50":status==="bad"?"#c64f54":"#d28a16";
+    }
+    function renderClients(rows,scoring) {
+      const body = document.getElementById("clientRows");
+      if (!rows.length) { body.innerHTML='<tr><td colspan="5">No hay clientes para estos filtros.</td></tr>'; return; }
+      body.innerHTML = rows.map(r=>`<tr><td>${esc(r.id)}</td><td>${esc(r.product)}</td><td>${scoring?pct(r.p):"No disponible"}</td><td>${Number(r.target)===1?"Incumplimiento observado":Number(r.target)===0?"Sin incumplimiento observado":"Sin etiqueta"}</td><td>${r.amount==null?"N/D":money.format(r.amount)}</td></tr>`).join("");
+    }
+    async function searchClient() {
+      const id = document.getElementById("clientSearch").value.trim();
+      const error = document.getElementById("profileError"), profile = document.getElementById("profile");
+      error.textContent = "";
+      if (!id) { error.textContent="Introduce un identificador de cliente."; profile.classList.remove("visible"); return; }
+      try {
+        const row = await getJSON(`/api/client?id=${encodeURIComponent(id)}`);
+        const items = [
+          ["Cliente",row.id],["Producto",row.product],["Ocupación",row.occupation],["Canal digital",row.digital==null?"Sin dato":Number(row.digital)?"Sí":"No"],
+          ["Resultado contractual",Number(row.target)===1?"Incumplimiento observado":Number(row.target)===0?"Sin incumplimiento observado":"Sin etiqueta"],
+          ["Score del modelo (orientativo)",row.p==null?"No disponible":pct(row.p)],["Importe contractual",row.amount==null?"N/D":money.format(row.amount)],
+          ["Ingreso total",row.income==null?"N/D":money.format(row.income)],["Cuota",row.installment==null?"N/D":money.format(row.installment)],
+          ["Edad",row.age==null?"N/D":`${fmt(row.age)} años`],["Género",row.gender],["Educación",row.education],
+          ["Situación familiar",row.marital_status],["Situación de vivienda",row.home_situation],
+          ["Antigüedad laboral",row.job_seniority],["Productos",row.num_products],
+          ["Cohorte tarjeta",row.has_card==null?"Sin dato":row.has_card?"Con tarjeta":"Sin tarjeta"],
+          ["Utilización observada",pct(row.utilization)],["Ratio ATM observado",pct(row.atm_ratio)],
+          ["Cobertura de pago observada",pct(row.payment_coverage)]
+        ];
+        profile.innerHTML = `<strong>Perfil ${esc(row.id)}</strong><div class="profile-grid">${items.map(([label,value])=>`<div class="profile-item"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`).join("")}</div>`;
+        profile.classList.add("visible");
+      } catch (exception) {
+        profile.classList.remove("visible");
+        error.textContent = exception.message.includes("404")?"No se encontró ese cliente.":"No se pudo consultar el perfil.";
+      }
+    }
+    filters.forEach(id=>document.getElementById(id).addEventListener("change",event=>{
+      if (event.target.matches('input[type="checkbox"]')) {
+        updateMultiSummary(id);
+        refresh();
+      }
+    }));
+    document.getElementById("resetFilters").addEventListener("click",()=>{
+      filters.forEach(id=>{
+        document.querySelectorAll(`#${id} input`).forEach(input=>{input.checked=false;});
+        updateMultiSummary(id);
+      });
+      refresh();
+    });
+    document.getElementById("segmentFilter").addEventListener("change",()=>{
+      if (currentChartsData) renderSegmentCharts(currentChartsData);
+    });
+    document.getElementById("searchClient").addEventListener("click",searchClient);
+    document.getElementById("clientSearch").addEventListener("keydown",event=>{if(event.key==="Enter")searchClient();});
+    refresh();
+  </script>
+</body>
+</html>

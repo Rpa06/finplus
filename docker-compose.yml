@@ -1,0 +1,22 @@
+services:
+  pipeline:
+    image: finplus-frl-engine
+    build: .
+    volumes:
+      - ./data/raw:/workspace/data/raw:ro
+      - ./artifacts:/workspace/artifacts
+    command: ["python", "jobs/run_pipeline.py"]
+
+  web:
+    image: finplus-frl-engine
+    build: .
+    depends_on:
+      pipeline:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./artifacts/serving:/workspace/artifacts/serving:ro
+      - ./app:/workspace/app:ro
+      - ./data/raw:/workspace/data/raw:ro
+    command: ["python", "app/server.py"]
