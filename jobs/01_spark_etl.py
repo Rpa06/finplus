@@ -1,12 +1,3 @@
-"""Capa 1 — ETL y Feature Store en PySpark para FinPlus FRL-Engine.
-
-Lee CLIENTS.csv y BEHAVIOURAL.csv con esquemas explícitos tipados, audita la
-calidad de datos frente a Data_Dictionary.xlsx, aísla BEHAVIORAL_SCORING para
-evitar fuga de información (data leakage), calcula variables estáticas y
-ventanas temporales móviles (3, 6 y 12 meses) y guarda los artefactos Gold y
-los JSON de auditoría/tendencias.
-"""
-
 from __future__ import annotations
 
 import json
